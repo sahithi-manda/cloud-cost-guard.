@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import pandas as pd
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cloud_cost_guard.data.generator import generate_usage_dataset
@@ -27,9 +28,14 @@ from cloud_cost_guard.models.anomaly_detector import (
     load_detector,
 )
 from cloud_cost_guard.models.forecaster import (
+    ARIMAForecaster,
     HoltWintersForecaster,
     RidgeRecursiveForecaster,
     despike_training_series,
+)
+from cloud_cost_guard.models.free_tier import (
+    FreeTierForecast,
+    forecast_all_free_tier_services,
 )
 from cloud_cost_guard.recommendations.advisor import (
     RecommendationReport,
@@ -57,13 +63,15 @@ class ForecastRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     horizon: int = Field(default=7, ge=1, le=30)
-    model: Literal["holt_winters", "ridge"] = "holt_winters"
+    model: Literal["holt_winters", "ridge", "arima"] = "holt_winters"
     daily_history: Optional[list[DailySpendInput]] = Field(default=None, min_length=3)
 
 
 class ForecastPoint(BaseModel):
     date: str
     predicted_cost_usd: float
+    lower_bound: Optional[float] = None
+    upper_bound: Optional[float] = None
 
 
 class ForecastResponse(BaseModel):
@@ -97,6 +105,12 @@ class TelemetryRecordInput(BaseModel):
         return self
 
 
+class AnomaliesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[TelemetryRecordInput] = Field(min_length=1)
+
+
 class DetectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -115,11 +129,30 @@ class DetectionItem(BaseModel):
     anomaly_score: float
 
 
+class AnomaliesResponse(BaseModel):
+    total_records: int
+    anomaly_count: int
+    detections: list[DetectionItem]
+
+
 class DetectResponse(BaseModel):
     total_records: int
     anomaly_count: int
     detections: list[DetectionItem]
     report: RecommendationReport
+
+
+class FreeTierRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[TelemetryRecordInput] = Field(min_length=1)
+    billing_cycle_days: int = Field(default=30, ge=1, le=31)
+
+
+class FreeTierResponse(BaseModel):
+    services_tracked: int
+    at_risk_or_exceeded_count: int
+    forecasts: list[FreeTierForecast]
 
 
 class DemoReportResponse(BaseModel):
@@ -150,26 +183,33 @@ def _load_default_daily_df() -> pd.DataFrame:
 def _run_forecast(
     history_df: pd.DataFrame,
     horizon: int,
-    model_name: Literal["holt_winters", "ridge"],
+    model_name: Literal["holt_winters", "ridge", "arima"],
 ) -> ForecastResponse:
-    if history_df is None or len(history_df) < 3:
+    min_days = 5 if model_name == "arima" else 3
+    if history_df is None or len(history_df) < min_days:
         raise HTTPException(
             status_code=400,
-            detail="At least 3 days of daily spend history are required.",
+            detail=f"At least {min_days} days of daily spend history are required for {model_name}.",
         )
 
     clean_history = despike_training_series(history_df)
-    forecaster = (
-        HoltWintersForecaster(seasonal_periods=7)
-        if model_name == "holt_winters"
-        else RidgeRecursiveForecaster(alpha=1.0)
-    )
-    preds_df = forecaster.fit(clean_history).predict(horizon)
+    forecasters = {
+        "holt_winters": lambda: HoltWintersForecaster(seasonal_periods=7),
+        "ridge": lambda: RidgeRecursiveForecaster(alpha=1.0),
+        "arima": lambda: ARIMAForecaster(seasonal_periods=7),
+    }
+    preds_df = forecasters[model_name]().fit(clean_history).predict(horizon)
 
     points = [
         ForecastPoint(
             date=row["date"].date().isoformat(),
             predicted_cost_usd=round(float(row["predicted_cost_usd"]), 4),
+            lower_bound=round(float(row["lower_bound"]), 4)
+            if "lower_bound" in preds_df.columns
+            else None,
+            upper_bound=round(float(row["upper_bound"]), 4)
+            if "upper_bound" in preds_df.columns
+            else None,
         )
         for _, row in preds_df.iterrows()
     ]
@@ -180,6 +220,33 @@ def _run_forecast(
         total_predicted_spend_usd=total_spend,
         forecast=points,
     )
+
+
+def _run_detection(
+    detector_obj: BaseAnomalyDetector | None,
+    records: list[TelemetryRecordInput],
+) -> tuple[pd.DataFrame, list[DetectionItem]]:
+    if detector_obj is None:
+        raise HTTPException(status_code=503, detail="Anomaly detector not initialized")
+
+    raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in records])
+    clean_df = clean_usage_data(raw_df)
+    feat_df = build_hourly_features(clean_df)
+    annotated = detector_obj.detect(feat_df)
+
+    detections = [
+        DetectionItem(
+            timestamp=pd.Timestamp(row["timestamp"]).isoformat(),
+            resource_id=str(row["resource_id"]),
+            service=str(row["service"]),
+            cost_usd=round(float(row["cost_usd"]), 4),
+            predicted_anomaly=bool(row["predicted_anomaly"]),
+            predicted_type=str(row["predicted_type"]),
+            anomaly_score=round(float(row["anomaly_score"]), 4),
+        )
+        for _, row in annotated.iterrows()
+    ]
+    return annotated, detections
 
 
 def create_app(
@@ -200,10 +267,30 @@ def create_app(
 
     application = FastAPI(
         title="Cloud Cost Guard ML API",
-        version="0.1.0",
-        description="AWS spend forecasting, anomaly detection, and FinOps recommendations",
+        version="0.2.0",
+        description="AWS spend & free-tier forecasting, anomaly detection, and FinOps recommendations",
         lifespan=lifespan,
     )
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:3000",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _resolve_history(req: ForecastRequest) -> pd.DataFrame:
+        if req.daily_history is not None:
+            history_df = pd.DataFrame([pt.model_dump() for pt in req.daily_history])
+            history_df["date"] = pd.to_datetime(history_df["date"], utc=True)
+            return history_df
+        return application.state.daily_df
 
     @application.get("/health", response_model=HealthResponse)
     def health() -> HealthResponse:
@@ -217,37 +304,13 @@ def create_app(
 
     @application.post("/forecast", response_model=ForecastResponse)
     def forecast_spend(req: ForecastRequest) -> ForecastResponse:
-        if req.daily_history is not None:
-            history_df = pd.DataFrame([pt.model_dump() for pt in req.daily_history])
-            history_df["date"] = pd.to_datetime(history_df["date"], utc=True)
-        else:
-            history_df = application.state.daily_df
-
-        return _run_forecast(history_df, horizon=req.horizon, model_name=req.model)
+        return _run_forecast(_resolve_history(req), horizon=req.horizon, model_name=req.model)
 
     @application.post("/detect", response_model=DetectResponse)
     def detect_anomalies(req: DetectRequest) -> DetectResponse:
-        detector_obj: BaseAnomalyDetector | None = getattr(application.state, "detector", None)
-        if detector_obj is None:
-            raise HTTPException(status_code=503, detail="Anomaly detector not initialized")
-
-        raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in req.records])
-        clean_df = clean_usage_data(raw_df)
-        feat_df = build_hourly_features(clean_df)
-        annotated = detector_obj.detect(feat_df)
-
-        detections = [
-            DetectionItem(
-                timestamp=pd.Timestamp(row["timestamp"]).isoformat(),
-                resource_id=str(row["resource_id"]),
-                service=str(row["service"]),
-                cost_usd=round(float(row["cost_usd"]), 4),
-                predicted_anomaly=bool(row["predicted_anomaly"]),
-                predicted_type=str(row["predicted_type"]),
-                anomaly_score=round(float(row["anomaly_score"]), 4),
-            )
-            for _, row in annotated.iterrows()
-        ]
+        annotated, detections = _run_detection(
+            getattr(application.state, "detector", None), req.records
+        )
         report = build_recommendation_report(
             annotated,
             min_hours=req.min_hours,
@@ -276,7 +339,7 @@ def create_app(
 
         report = build_recommendation_report(annotated, min_hours=2, min_waste_usd=1.0)
         daily_df = aggregate_daily_spend(clean_df)
-        forecast = _run_forecast(daily_df, horizon=horizon, model_name="holt_winters")
+        forecast = _run_forecast(daily_df, horizon=horizon, model_name="arima")
 
         return DemoReportResponse(
             days_simulated=days,
@@ -286,6 +349,49 @@ def create_app(
             report=report,
         )
 
+    ml_router = APIRouter(prefix="/ml", tags=["ML Engine"])
+
+    @ml_router.post("/forecast", response_model=ForecastResponse)
+    def ml_forecast(req: ForecastRequest) -> ForecastResponse:
+        return _run_forecast(_resolve_history(req), horizon=req.horizon, model_name=req.model)
+
+    @ml_router.post("/anomalies", response_model=AnomaliesResponse)
+    def ml_anomalies(req: AnomaliesRequest) -> AnomaliesResponse:
+        _, detections = _run_detection(
+            getattr(application.state, "detector", None), req.records
+        )
+        return AnomaliesResponse(
+            total_records=len(detections),
+            anomaly_count=sum(1 for d in detections if d.predicted_anomaly),
+            detections=detections,
+        )
+
+    @ml_router.post("/recommendations", response_model=RecommendationReport)
+    def ml_recommendations(req: DetectRequest) -> RecommendationReport:
+        annotated, _ = _run_detection(
+            getattr(application.state, "detector", None), req.records
+        )
+        return build_recommendation_report(
+            annotated,
+            min_hours=req.min_hours,
+            min_waste_usd=req.min_waste_usd,
+        )
+
+    @ml_router.post("/free-tier", response_model=FreeTierResponse)
+    def ml_free_tier(req: FreeTierRequest) -> FreeTierResponse:
+        raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in req.records])
+        clean_df = clean_usage_data(raw_df)
+        forecasts = forecast_all_free_tier_services(
+            clean_df, billing_cycle_days=req.billing_cycle_days
+        )
+        at_risk = sum(1 for item in forecasts if item.status in {"AT_RISK", "EXCEEDED"})
+        return FreeTierResponse(
+            services_tracked=len(forecasts),
+            at_risk_or_exceeded_count=at_risk,
+            forecasts=forecasts,
+        )
+
+    application.include_router(ml_router)
     return application
 
 

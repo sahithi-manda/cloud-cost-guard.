@@ -1,34 +1,45 @@
-# Cloud Cost Guard (AI/ML Engine)
+# Cloud Cost Guard — AI/ML Engine
 
-End-to-end AI/ML pipeline for synthetic AWS usage generation, daily cloud spend forecasting, hybrid anomaly detection, and explainable FinOps recommendations.
+AI/ML intelligence engine for **Cloud Cost Guard**, a free-tier AWS tracker with spend forecasting, quota exhaustion alerts, anomaly detection, and explainable FinOps recommendations.
 
-## Setup
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-```
+## Why Synthetic AWS Data?
+Early-stage student and developer AWS accounts rarely have months of labeled billing history or production incidents. To train and evaluate models rigorously without cold-start bias, `src/cloud_cost_guard/data/generator.py` synthesizes realistic hourly telemetry (diurnal business cycles, weekend dips, organic growth, AWS CUR amortized S3 pricing, and `$0.09/GB` egress) with 4 labeled incident patterns:
+* `crypto_mining_spike` (sustained ~96% CPU + compute scale-up)
+* `idle_resource` (flat provisioned compute spend with `< 5%` CPU)
+* `storage_runaway` (S3 volume growth + 6x–11x outbound egress spike)
+* `autoscaling_burst` (short multi-fold serverless/container surge)
 
-## Run Pipeline Modules
-```powershell
-$env:PYTHONPATH = "src"
-python -m cloud_cost_guard.data.validator
-python -m cloud_cost_guard.data.preprocess
-python -m cloud_cost_guard.features.engineer
-python -m cloud_cost_guard.models.forecaster
-python -m cloud_cost_guard.models.anomaly_detector
-python -m cloud_cost_guard.evaluation.metrics
-python -m cloud_cost_guard.recommendations.advisor
-```
+## Measured Holdout Results
+### Daily Spend Forecasting (`24` train days → `6` holdout days)
+* **Seasonal Naive (raw baseline):** `MAE = $23.24` | `RMSE = $40.76` | `MAPE = 30.94%`
+* **Holt-Winters (raw):** `MAE = $18.33` | `RMSE = $21.51` | `MAPE = 24.44%`
+* **Ridge Recursive (MAD-despiked):** `MAE = $1.52` | `RMSE = $2.12` | `MAPE = 2.29%`
+* **Holt-Winters (MAD-despiked):** `MAE = $1.39` | `RMSE = $2.26` | `MAPE = 2.16%`
+* **Seasonal ARIMA (MAD-despiked):** `MAE = $1.36` | `RMSE = $2.26` | `MAPE = 2.12%` (with 95% confidence intervals)
 
-## Start FastAPI Server
+### Anomaly Detection (`50/50` chronological split, `44` holdout anomalies)
+* **Rolling Z-Score (`z >= 3.0`):** `Precision = 0.20` | `Recall = 0.09` | `F1 = 0.13`
+* **Isolation Forest (`contamination=0.03`):** `Precision = 0.49` | `Recall = 1.00` | `F1 = 0.66` | `PR-AUC = 0.8885`
+* **Hybrid Cost Guard (Isolation Forest + 6h sustained-idle rule + recovery filter):** `Precision = 0.76` | `Recall = 1.00` | `F1 = 0.86` | `PR-AUC = 0.9615` | `ROC-AUC = 0.999`
+
+## Teammate Integration Contract (FastAPI `/ml/*`)
+Start the ML service locally:
 ```powershell
 $env:PYTHONPATH = "src"
 uvicorn cloud_cost_guard.api.main:app --reload
 ```
-Open Swagger UI at `http://127.0.0.1:8000/docs` (`GET /health`, `POST /forecast`, `POST /detect`, `GET /demo/report`).
+Interactive OpenAPI docs: `http://127.0.0.1:8000/docs` (CORS enabled for `localhost:3000` & `localhost:5173`).
 
-## Run Tests
+* **`POST /ml/forecast`**: Predicts daily spend (`model`: `"arima"` | `"holt_winters"` | `"ridge"`, `horizon`: `1..30`, optional `daily_history`) with `lower_bound` / `upper_bound` on ARIMA.
+* **`POST /ml/anomalies`**: Accepts raw AWS `records` (`timestamp`, 12-digit `account_id`, `service`, `region`, `environment`, `resource_id`, `usage_qty`, `usage_unit`, `cpu_utilization_pct` required for `EC2`/`RDS`/`EKS`, `network_out_gb`, `cost_usd`) and runs cleaning, feature engineering, and hybrid detection.
+* **`POST /ml/recommendations`**: Returns prioritized `RecommendationReport` with observed waste, estimated monthly savings, root-cause drivers, and FinOps remediation actions.
+* **`POST /ml/free-tier`**: Computes Free-Tier utilization % and exhaustion dates with 95% confidence bounds (`AT_RISK`, `EXCEEDED`, `ON_TRACK`) across `EC2`, `S3`, `RDS`, `Lambda`, and `DATA_TRANSFER`.
+* **`GET /demo/report`**: One-click end-to-end simulation + forecast + recommendations demo payload.
+
+## Setup & Tests
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 pytest -v
 ```

@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from statsmodels.tsa.arima.model import ARIMA
 from dataclasses import dataclass
 
 import numpy as np
@@ -240,7 +240,68 @@ class RidgeRecursiveForecaster:
             history.append(y_hat)
 
         return pd.DataFrame({"date": future_dates, "predicted_cost_usd": preds})
+class ARIMAForecaster:
+    """Seasonal ARIMA forecaster producing point predictions and confidence intervals."""
 
+    def __init__(
+        self,
+        order: tuple[int, int, int] = (1, 1, 1),
+        seasonal_periods: int = 7,
+        alpha: float = 0.05,
+    ) -> None:
+        if not (0.0 < alpha < 1.0):
+            raise ValueError("alpha must be strictly between 0 and 1")
+        self.order = order
+        self.seasonal_periods = seasonal_periods
+        self.alpha = alpha
+        self._fitted_model = None
+        self._last_date: pd.Timestamp | None = None
+
+    def fit(
+        self,
+        daily_df: pd.DataFrame,
+        date_col: str = "date",
+        target_col: str = "total_cost_usd",
+    ) -> ARIMAForecaster:
+        if len(daily_df) < 5:
+            raise ValueError("Need at least 5 days of history to fit ARIMA")
+
+        ordered = daily_df.sort_values(date_col).reset_index(drop=True)
+        series = ordered[target_col].to_numpy(dtype=float)
+        self._last_date = pd.to_datetime(ordered[date_col].iloc[-1], utc=True)
+
+        use_seasonal = len(series) >= 2 * self.seasonal_periods
+        seasonal_order = (1, 0, 0, self.seasonal_periods) if use_seasonal else (0, 0, 0, 0)
+
+        model = ARIMA(
+            series,
+            order=self.order,
+            seasonal_order=seasonal_order,
+            enforce_stationarity=False,
+            enforce_invertibility=False,
+        )
+        self._fitted_model = model.fit()
+        return self
+
+    def predict(self, horizon: int) -> pd.DataFrame:
+        if self._fitted_model is None or self._last_date is None:
+            raise RuntimeError("Model must be fitted before calling predict()")
+        if horizon <= 0:
+            raise ValueError("horizon must be positive")
+
+        summary = self._fitted_model.get_forecast(steps=horizon).summary_frame(alpha=self.alpha)
+        preds = np.round(np.clip(summary["mean"].to_numpy(dtype=float), 0.0, None), 4)
+        lower = np.round(np.clip(summary["mean_ci_lower"].to_numpy(dtype=float), 0.0, None), 4)
+        upper = np.round(np.clip(summary["mean_ci_upper"].to_numpy(dtype=float), 0.0, None), 4)
+
+        return pd.DataFrame(
+            {
+                "date": _future_dates(self._last_date, horizon),
+                "predicted_cost_usd": preds,
+                "lower_bound": lower,
+                "upper_bound": upper,
+            }
+        )
 
 if __name__ == "__main__":
     from cloud_cost_guard.data.preprocess import chronological_split
@@ -252,15 +313,19 @@ if __name__ == "__main__":
     clean_train_df = despike_training_series(train_df)
     horizon = len(test_df)
     y_test = test_df["total_cost_usd"]
-
+    
     models = {
         "Seasonal Naive (raw)": SeasonalNaiveForecaster(7).fit(train_df),
         "Holt-Winters (raw)": HoltWintersForecaster(7).fit(train_df),
         "Holt-Winters (despiked)": HoltWintersForecaster(7).fit(clean_train_df),
         "Ridge Recursive (despiked)": RidgeRecursiveForecaster(alpha=1.0).fit(clean_train_df),
+        "ARIMA (despiked)": ARIMAForecaster(seasonal_periods=7).fit(clean_train_df),
     }
 
     print(f"Train days: {len(train_df)} | Holdout test days: {horizon}")
     for name, model in models.items():
         preds = model.predict(horizon)["predicted_cost_usd"]
         print(f"{name:28s} -> {evaluate_forecast(y_test, preds)}")
+
+    print("\nARIMA 95% Forecast Interval:")
+    print(models["ARIMA (despiked)"].predict(horizon).to_string(index=False))

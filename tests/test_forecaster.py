@@ -14,6 +14,46 @@ from cloud_cost_guard.models.forecaster import (
     despike_training_series,
     evaluate_forecast,
 )
+from cloud_cost_guard.models.forecaster import (
+    ARIMAForecaster,
+    HoltWintersForecaster,
+    RidgeRecursiveForecaster,
+    SeasonalNaiveForecaster,
+    despike_training_series,
+    evaluate_forecast,
+)
+
+
+def test_arima_forecaster_predicts_weekly_trend_with_confidence_bounds() -> None:
+    df = _make_synthetic_daily_series(days=28)
+    train_df = df.iloc[:21]
+    test_df = df.iloc[21:]
+
+    preds_df = ARIMAForecaster(seasonal_periods=7).fit(train_df).predict(horizon=7)
+
+    assert list(preds_df.columns) == ["date", "predicted_cost_usd", "lower_bound", "upper_bound"]
+    assert len(preds_df) == 7
+    assert (preds_df["lower_bound"] >= 0.0).all()
+    assert (preds_df["lower_bound"] <= preds_df["predicted_cost_usd"]).all()
+    assert (preds_df["predicted_cost_usd"] <= preds_df["upper_bound"]).all()
+
+    metrics = evaluate_forecast(test_df["total_cost_usd"], preds_df["predicted_cost_usd"])
+    assert metrics.mae < 1.0
+
+
+def test_arima_forecaster_short_fallback_and_validation() -> None:
+    short_df = _make_synthetic_daily_series(days=10)
+    preds = ARIMAForecaster(seasonal_periods=7).fit(short_df).predict(horizon=3)
+    assert len(preds) == 3
+
+    with pytest.raises(ValueError, match="at least 5 days"):
+        ARIMAForecaster().fit(_make_synthetic_daily_series(days=4))
+
+    with pytest.raises(ValueError, match="alpha"):
+        ARIMAForecaster(alpha=1.5)
+
+    with pytest.raises(RuntimeError, match="fitted before"):
+        ARIMAForecaster().predict(horizon=3)
 
 
 def test_despike_training_series_caps_weekday_spike_only() -> None:

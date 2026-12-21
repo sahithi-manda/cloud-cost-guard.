@@ -36,8 +36,8 @@ def test_health_endpoint_reports_ready(client: TestClient) -> None:
     assert body["daily_history_days"] == 21
 
 
-@pytest.mark.parametrize("model_name", ["holt_winters", "ridge"])
-def test_forecast_endpoint_supports_both_models(client: TestClient, model_name: str) -> None:
+@pytest.mark.parametrize("model_name", ["holt_winters", "ridge", "arima"])
+def test_forecast_endpoint_supports_all_models(client: TestClient, model_name: str) -> None:
     response = client.post("/forecast", json={"horizon": 5, "model": model_name})
     assert response.status_code == 200
     body = response.json()
@@ -45,6 +45,9 @@ def test_forecast_endpoint_supports_both_models(client: TestClient, model_name: 
     assert body["horizon"] == 5
     assert len(body["forecast"]) == 5
     assert body["total_predicted_spend_usd"] > 0.0
+    if model_name == "arima":
+        point = body["forecast"][0]
+        assert point["lower_bound"] <= point["predicted_cost_usd"] <= point["upper_bound"]
 
 
 def test_forecast_endpoint_rejects_too_short_custom_history(client: TestClient) -> None:
@@ -118,3 +121,50 @@ def test_demo_report_endpoint_runs_end_to_end(client: TestClient) -> None:
     assert body["total_spend_usd"] > 0.0
     assert len(body["forecast"]["forecast"]) == 5
     assert "recommendations" in body["report"]
+
+
+def test_ml_contract_endpoints_work_for_teammate_integration(client: TestClient) -> None:
+    fc_resp = client.post("/ml/forecast", json={"horizon": 4, "model": "arima"})
+    assert fc_resp.status_code == 200
+    assert len(fc_resp.json()["forecast"]) == 4
+
+    sample_payload = {
+        "records": [
+            {
+                "timestamp": "2026-01-15T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "dev",
+                "resource_id": "i-0idle-test",
+                "usage_qty": 4.0,
+                "usage_unit": "vCPU-hours",
+                "cpu_utilization_pct": 1.2,
+                "network_out_gb": 0.02,
+                "cost_usd": 0.40,
+            }
+        ]
+    }
+    anom_resp = client.post("/ml/anomalies", json=sample_payload)
+    assert anom_resp.status_code == 200
+    assert anom_resp.json()["anomaly_count"] == 1
+
+    rec_resp = client.post("/ml/recommendations", json=sample_payload)
+    assert rec_resp.status_code == 200
+    assert rec_resp.json()["total_recommendations"] == 1
+
+    ft_resp = client.post("/ml/free-tier", json=sample_payload)
+    assert ft_resp.status_code == 200
+    assert ft_resp.json()["services_tracked"] >= 1
+
+
+def test_cors_headers_allow_frontend_origins(client: TestClient) -> None:
+    resp = client.options(
+        "/ml/forecast",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
