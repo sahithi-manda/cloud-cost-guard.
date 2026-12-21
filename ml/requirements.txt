@@ -1,0 +1,8 @@
+# Cloud Cost Guard — AI/ML Division Requirements
+# Sprint 0: Project Initialization
+python-dotenv>=1.0.0,<2.0.0
+pytest>=8.0.0,<9.0.0
+
+# Sprint 1: Synthetic AWS Usage Data Generation
+numpy>=2.0.0,<3.0.0
+pandas>=2.2.0,<3.0.0

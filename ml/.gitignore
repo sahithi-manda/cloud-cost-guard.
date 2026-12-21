@@ -1,0 +1,46 @@
+# Virtual environments inside ml/
+.venv/
+venv/
+env/
+
+# Environment variables & secrets (keep .env.example tracked!)
+.env
+.env.*
+!.env.example
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Logs
+logs/
+*.log
+
+# Generated datasets (keep .gitkeep files tracked)
+data/raw/*
+!data/raw/.gitkeep
+data/synthetic/*
+!data/synthetic/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+
+# Serialized model artifacts (keep .gitkeep tracked)
+trained_models/*
+!trained_models/.gitkeep
+
+# Generated reports & plots (commit selectively only when agreed)
+reports/figures/*
+!reports/figures/.gitkeep
+reports/metrics/*
+!reports/metrics/.gitkeep
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
