@@ -1,0 +1,9 @@
+[project]
+name = "cloud-cost-guard"
+version = "0.1.0"
+description = "AI/ML engine for AWS cloud cost forecasting, anomaly detection, and optimization"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
