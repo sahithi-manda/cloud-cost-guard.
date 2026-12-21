@@ -6,3 +6,8 @@ pytest>=8.0.0,<9.0.0
 # Sprint 1: Synthetic AWS Usage Data Generation
 numpy>=2.0.0,<3.0.0
 pandas>=2.2.0,<3.0.0
+
+# Sprint 2: Exploratory Data Analysis & Visualization
+matplotlib>=3.9.0,<4.0.0
+seaborn>=0.13.0,<1.0.0
+jupyter>=1.1.0,<2.0.0
