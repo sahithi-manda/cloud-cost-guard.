@@ -5,6 +5,7 @@ import pytest
 from cloud_cost_guard.evaluation.metrics import (
     error_analysis_report,
     evaluate_anomaly_report,
+    threshold_sweep_report,
     walk_forward_forecast_eval,
 )
 from cloud_cost_guard.models.forecaster import HoltWintersForecaster
@@ -61,3 +62,13 @@ def test_walk_forward_forecast_eval_runs_multiple_folds() -> None:
     )
     assert summary.n_folds == 4
     assert summary.mean_mape_pct < 5.0
+
+
+def test_threshold_sweep_report_shows_precision_recall_tradeoff() -> None:
+    y_true = np.array([False, False, False, True, True])
+    y_scores = np.array([-0.1, 0.01, 0.03, 0.05, 0.2])
+
+    sweep = threshold_sweep_report(y_true, y_scores, thresholds=(0.0, 0.04))
+    assert list(sweep["flagged"]) == [4, 2]
+    assert sweep.loc[1, "precision"] == 1.0
+    assert sweep.loc[1, "recall"] == 1.0

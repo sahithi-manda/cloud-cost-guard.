@@ -140,6 +140,30 @@ def walk_forward_forecast_eval(
     )
 
 
+def threshold_sweep_report(
+    y_true: np.ndarray | pd.Series,
+    y_scores: np.ndarray | pd.Series,
+    thresholds: tuple[float, ...] = (0.0, 0.02, 0.04, 0.06, 0.08),
+) -> pd.DataFrame:
+    """Evaluate Precision, Recall, and F1 across candidate score cutoff thresholds."""
+    actual = np.asarray(y_true, dtype=bool)
+    scores = np.asarray(y_scores, dtype=float)
+    rows: list[dict[str, float | int]] = []
+
+    for thresh in thresholds:
+        preds = scores > thresh
+        rows.append(
+            {
+                "threshold": thresh,
+                "flagged": int(preds.sum()),
+                "precision": round(float(precision_score(actual, preds, zero_division=0)), 4),
+                "recall": round(float(recall_score(actual, preds, zero_division=0)), 4),
+                "f1": round(float(f1_score(actual, preds, zero_division=0)), 4),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 if __name__ == "__main__":
     from cloud_cost_guard.data.preprocess import chronological_split
     from cloud_cost_guard.models.anomaly_detector import (
@@ -156,15 +180,24 @@ if __name__ == "__main__":
     hourly_df["timestamp"] = pd.to_datetime(hourly_df["timestamp"], utc=True)
     train_h, test_h = chronological_split(hourly_df, train_ratio=0.5, time_col="timestamp")
 
+    hybrid = HybridCostGuardDetector(contamination=0.025, score_offset=0.04).fit(train_h)
     for name, det in [
         ("Isolation Forest", IsolationForestDetector(contamination=0.03).fit(train_h)),
-        ("Hybrid Cost Guard", HybridCostGuardDetector(contamination=0.025).fit(train_h)),
+        ("Hybrid Cost Guard", hybrid),
     ]:
         preds = det.predict(test_h)
         scores = det.score_samples(test_h)
         print(f"\n=== {name} ===")
         print(evaluate_anomaly_report(test_h["is_anomaly"], preds, scores))
         print("Error Analysis:", error_analysis_report(test_h, preds))
+
+    print("\n=== Hybrid Threshold Sweep ===")
+    print(
+        threshold_sweep_report(
+            test_h["is_anomaly"],
+            hybrid.score_samples(test_h),
+        ).to_string(index=False)
+    )
 
     daily_df = pd.read_csv("data/processed/daily_spend.csv")
     daily_df["date"] = pd.to_datetime(daily_df["date"], utc=True)

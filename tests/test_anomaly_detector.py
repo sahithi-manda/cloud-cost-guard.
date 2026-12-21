@@ -6,6 +6,7 @@ import pytest
 
 from cloud_cost_guard.features.engineer import ANOMALY_FEATURE_COLUMNS
 from cloud_cost_guard.models.anomaly_detector import (
+    BaseAnomalyDetector,
     HybridCostGuardDetector,
     IsolationForestDetector,
     ZScoreAnomalyDetector,
@@ -103,3 +104,29 @@ def test_anomaly_detector_validation_errors() -> None:
     metrics = evaluate_anomaly_predictions([True, False, True], [False, False, True])
     assert metrics.precision == 1.0
     assert metrics.recall == 0.5
+
+
+def test_hybrid_detector_requires_sustained_idle_window() -> None:
+    df = _make_synthetic_feature_df(n_normal=20)[:20].copy()
+    df["timestamp"] = pd.date_range("2026-01-01", periods=20, freq="h", tz="UTC")
+    df["resource_id"] = "i-dev-test"
+
+    # Short 2-hour night dip should NOT trigger sustained idle
+    df.loc[2:3, "cpu_utilization_pct"] = 2.0
+    # Sustained 6-hour idle block (hours 10..15) SHOULD trigger starting at hour 15
+    df.loc[10:15, "cpu_utilization_pct"] = 2.0
+
+    det = HybridCostGuardDetector(
+        contamination=0.05, idle_min_hours=6, score_offset=0.5, random_state=42
+    ).fit(df)
+    preds = det.predict(df)
+
+    assert not preds[2:4].any()
+    assert not preds[10:15].any()
+    assert preds[15]
+
+
+def test_save_detector_rejects_main_module(tmp_path: Path) -> None:
+    main_cls = type("MainOnlyDetector", (BaseAnomalyDetector,), {"__module__": "__main__"})
+    with pytest.raises(ValueError, match="__main__"):
+        save_detector(main_cls(), tmp_path / "bad.joblib")
