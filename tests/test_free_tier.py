@@ -52,3 +52,20 @@ def test_forecast_all_free_tier_services_runs_on_clean_dataset() -> None:
     forecasts = forecast_all_free_tier_services(clean_df)
     services = {f.service for f in forecasts}
     assert {"EC2", "S3", "RDS", "Lambda", "DATA_TRANSFER"}.issubset(services)
+
+
+def test_free_tier_gauge_mode_uses_latest_snapshot_not_cumulative_sum() -> None:
+    quota = FreeTierQuota(service="S3", monthly_limit=5.0, unit="GB", metric_type="gauge")
+    # Daily snapshots: 3.0 -> 3.2 -> 3.4 -> 3.6 GB (+0.2 GB/day)
+    result = forecast_service_exhaustion(
+        "S3",
+        [3.0, 3.2, 3.4, 3.6],
+        pd.Timestamp("2026-01-04T00:00:00Z"),
+        quota,
+        billing_cycle_days=30,
+    )
+    assert result.used_qty == pytest.approx(3.6)
+    assert result.remaining_qty == pytest.approx(1.4)
+    assert result.daily_burn_rate == pytest.approx(0.2)
+    assert result.expected_days_remaining == pytest.approx(7.0)
+    assert result.status == "AT_RISK"

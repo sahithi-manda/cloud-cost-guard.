@@ -22,7 +22,7 @@ def client():
         {"date": dates, "total_cost_usd": [weekly[i % 7] for i in range(21)]}
     )
 
-    app = create_app(detector=detector, daily_df=daily_df)
+    app = create_app(detector=detector, daily_df=daily_df, reference_df=sample_feat)
     with TestClient(app) as test_client:
         yield test_client
 
@@ -168,3 +168,70 @@ def test_cors_headers_allow_frontend_origins(client: TestClient) -> None:
     )
     assert resp.status_code == 200
     assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+
+def test_ml_risk_score_drift_and_delayed_billing_endpoints(client: TestClient) -> None:
+    health_resp = client.get("/ml/health")
+    assert health_resp.status_code == 200
+    assert health_resp.json()["status"] == "ok"
+
+    payload = {
+        "records": [
+            {
+                "timestamp": "2026-01-15T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "dev",
+                "resource_id": "i-0idle-test",
+                "usage_qty": 4.0,
+                "usage_unit": "vCPU-hours",
+                "cpu_utilization_pct": 1.2,
+                "network_out_gb": 0.02,
+                "cost_usd": 0.40,
+            },
+            {
+                "timestamp": "2026-01-15T13:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "dev",
+                "resource_id": "i-0idle-test",
+                "usage_qty": 4.0,
+                "usage_unit": "vCPU-hours",
+                "cpu_utilization_pct": 1.0,
+                "network_out_gb": 0.02,
+                "cost_usd": None,
+                "is_billing_delayed": True,
+            },
+        ]
+    }
+    risk_resp = client.post("/ml/risk-score", json=payload)
+    assert risk_resp.status_code == 200
+    risk_body = risk_resp.json()
+    assert 0.0 <= risk_body["overall_score"] <= 100.0
+    assert risk_body["risk_tier"] in {"low", "medium", "high", "critical"}
+
+    drift_payload = {
+        "records": [
+            {
+                "timestamp": "2026-01-15T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "i-0drift-test",
+                "usage_qty": 200.0,
+                "usage_unit": "vCPU-hours",
+                "cpu_utilization_pct": 95.0,
+                "network_out_gb": 50.0,
+                "cost_usd": 100.0,
+            }
+        ],
+        "ks_threshold": 0.20,
+    }
+    drift_resp = client.post("/ml/drift", json=drift_payload)
+    assert drift_resp.status_code == 200
+    drift_body = drift_resp.json()
+    assert drift_body["features_checked"] >= 4
+    assert drift_body["overall_drift_detected"] is True

@@ -37,6 +37,11 @@ from cloud_cost_guard.models.free_tier import (
     FreeTierForecast,
     forecast_all_free_tier_services,
 )
+from cloud_cost_guard.models.risk_scorer import (
+    RiskScoreReport,
+    compute_risk_score,
+)
+from cloud_cost_guard.monitoring.drift import DriftReport, detect_data_drift
 from cloud_cost_guard.recommendations.advisor import (
     RecommendationReport,
     build_recommendation_report,
@@ -44,6 +49,7 @@ from cloud_cost_guard.recommendations.advisor import (
 
 DEFAULT_MODEL_PATH = Path("models/artifacts/hybrid_detector.joblib")
 DEFAULT_DAILY_PATH = Path("data/processed/daily_spend.csv")
+DEFAULT_REFERENCE_PATH = Path("data/processed/features_hourly.csv")
 
 
 class HealthResponse(BaseModel):
@@ -94,7 +100,8 @@ class TelemetryRecordInput(BaseModel):
     usage_unit: str = Field(min_length=1, max_length=32)
     cpu_utilization_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     network_out_gb: float = Field(default=0.0, ge=0.0)
-    cost_usd: float = Field(ge=0.0)
+    cost_usd: Optional[float] = Field(default=None, ge=0.0)
+    is_billing_delayed: bool = False
 
     @model_validator(mode="after")
     def validate_compute_cpu(self) -> TelemetryRecordInput:
@@ -155,6 +162,13 @@ class FreeTierResponse(BaseModel):
     forecasts: list[FreeTierForecast]
 
 
+class DriftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    records: list[TelemetryRecordInput] = Field(min_length=1)
+    ks_threshold: float = Field(default=0.20, gt=0.0, le=1.0)
+
+
 class DemoReportResponse(BaseModel):
     days_simulated: int
     total_spend_usd: float
@@ -178,6 +192,15 @@ def _load_default_daily_df() -> pd.DataFrame:
         return df
     sample_clean = clean_usage_data(generate_usage_dataset(days=30))
     return aggregate_daily_spend(sample_clean)
+
+
+def _load_default_reference_df() -> pd.DataFrame:
+    if DEFAULT_REFERENCE_PATH.exists():
+        df = pd.read_csv(DEFAULT_REFERENCE_PATH, dtype={"account_id": str})
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        return df
+    sample_raw = generate_usage_dataset(days=7)
+    return build_hourly_features(clean_usage_data(sample_raw))
 
 
 def _run_forecast(
@@ -252,6 +275,7 @@ def _run_detection(
 def create_app(
     detector: Optional[BaseAnomalyDetector] = None,
     daily_df: Optional[pd.DataFrame] = None,
+    reference_df: Optional[pd.DataFrame] = None,
 ) -> FastAPI:
     """Create and configure the Cloud Cost Guard FastAPI application."""
 
@@ -262,6 +286,9 @@ def create_app(
         )
         application.state.daily_df = (
             daily_df.copy() if daily_df is not None else _load_default_daily_df()
+        )
+        application.state.reference_df = (
+            reference_df.copy() if reference_df is not None else _load_default_reference_df()
         )
         yield
 
@@ -351,6 +378,10 @@ def create_app(
 
     ml_router = APIRouter(prefix="/ml", tags=["ML Engine"])
 
+    @ml_router.get("/health", response_model=HealthResponse)
+    def ml_health() -> HealthResponse:
+        return health()
+
     @ml_router.post("/forecast", response_model=ForecastResponse)
     def ml_forecast(req: ForecastRequest) -> ForecastResponse:
         return _run_forecast(_resolve_history(req), horizon=req.horizon, model_name=req.model)
@@ -390,6 +421,23 @@ def create_app(
             at_risk_or_exceeded_count=at_risk,
             forecasts=forecasts,
         )
+
+    @ml_router.post("/risk-score", response_model=RiskScoreReport)
+    def ml_risk_score(req: AnomaliesRequest) -> RiskScoreReport:
+        annotated, _ = _run_detection(
+            getattr(application.state, "detector", None), req.records
+        )
+        return compute_risk_score(annotated)
+
+    @ml_router.post("/drift", response_model=DriftReport)
+    def ml_drift(req: DriftRequest) -> DriftReport:
+        ref_df: pd.DataFrame | None = getattr(application.state, "reference_df", None)
+        if ref_df is None or ref_df.empty:
+            raise HTTPException(status_code=503, detail="Reference baseline not initialized")
+
+        raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in req.records])
+        current_df = build_hourly_features(clean_usage_data(raw_df))
+        return detect_data_drift(ref_df, current_df, ks_threshold=req.ks_threshold)
 
     application.include_router(ml_router)
     return application

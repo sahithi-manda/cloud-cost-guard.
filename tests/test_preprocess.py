@@ -4,7 +4,6 @@ import pandas as pd
 import pytest
 
 from cloud_cost_guard.data.generator import generate_usage_dataset
-from cloud_cost_guard.data.preprocess import clean_usage_data, load_raw_usage_csv
 from cloud_cost_guard.data.preprocess import (
     aggregate_daily_spend,
     chronological_split,
@@ -100,3 +99,17 @@ def test_clean_usage_data_handles_structural_vs_sporadic_cpu_nulls() -> None:
     s3_clean = cleaned[cleaned["service"] == "S3"]
     assert (s3_clean["has_cpu_metric"] == 0).all()
     assert (s3_clean["cpu_utilization_pct"] == 0.0).all()
+
+
+def test_clean_usage_data_handles_delayed_billing_null_costs() -> None:
+    df = generate_usage_dataset(days=2)
+    s3_indices = df.index[df["resource_id"] == "bucket-datalake-prod"]
+    expected_prev_cost = float(df.loc[s3_indices[0], "cost_usd"])
+    df.loc[s3_indices[1], "cost_usd"] = None
+
+    cleaned = clean_usage_data(df)
+    assert cleaned["cost_usd"].isna().sum() == 0
+    s3_clean = cleaned[cleaned["resource_id"] == "bucket-datalake-prod"].reset_index(drop=True)
+    assert bool(s3_clean.loc[1, "is_billing_delayed"]) is True
+    assert bool(s3_clean.loc[0, "is_billing_delayed"]) is False
+    assert s3_clean.loc[1, "cost_usd"] == expected_prev_cost

@@ -30,10 +30,13 @@ uvicorn cloud_cost_guard.api.main:app --reload
 ```
 Interactive OpenAPI docs: `http://127.0.0.1:8000/docs` (CORS enabled for `localhost:3000` & `localhost:5173`).
 
+* **`GET /ml/health`**: Returns service status, loaded model readiness, and baseline history length.
 * **`POST /ml/forecast`**: Predicts daily spend (`model`: `"arima"` | `"holt_winters"` | `"ridge"`, `horizon`: `1..30`, optional `daily_history`) with `lower_bound` / `upper_bound` on ARIMA.
-* **`POST /ml/anomalies`**: Accepts raw AWS `records` (`timestamp`, 12-digit `account_id`, `service`, `region`, `environment`, `resource_id`, `usage_qty`, `usage_unit`, `cpu_utilization_pct` required for `EC2`/`RDS`/`EKS`, `network_out_gb`, `cost_usd`) and runs cleaning, feature engineering, and hybrid detection.
+* **`POST /ml/anomalies`**: Accepts raw AWS `records` (`timestamp`, 12-digit `account_id`, `service`, `region`, `environment`, `resource_id`, `usage_qty`, `usage_unit`, `cpu_utilization_pct` required for `EC2`/`RDS`/`EKS`, `network_out_gb`, optional `cost_usd` + `is_billing_delayed` for delayed billing) and runs cleaning, feature engineering, and hybrid detection.
 * **`POST /ml/recommendations`**: Returns prioritized `RecommendationReport` with observed waste, estimated monthly savings, root-cause drivers, and FinOps remediation actions.
-* **`POST /ml/free-tier`**: Computes Free-Tier utilization % and exhaustion dates with 95% confidence bounds (`AT_RISK`, `EXCEEDED`, `ON_TRACK`) across `EC2`, `S3`, `RDS`, `Lambda`, and `DATA_TRANSFER`.
+* **`POST /ml/free-tier`**: Computes Free-Tier utilization % and exhaustion dates with 95% confidence bounds (`AT_RISK`, `EXCEEDED`, `ON_TRACK`) across `EC2`, `S3`, `RDS`, `Lambda`, and `DATA_TRANSFER` (supporting both `additive` and `gauge` metrics).
+* **`POST /ml/risk-score`**: Computes an interpretable `0–100` account & per-resource risk score across Free-Tier pressure, anomaly severity, and spend velocity.
+* **`POST /ml/drift`**: Runs two-sample Kolmogorov–Smirnov distribution checks (`scipy.stats.ks_2samp`) comparing incoming telemetry against reference baseline features.
 * **`GET /demo/report`**: One-click end-to-end simulation + forecast + recommendations demo payload.
 
 ## Setup & Tests

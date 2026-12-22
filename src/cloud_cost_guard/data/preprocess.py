@@ -35,8 +35,22 @@ def clean_usage_data(df: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    for col in ("usage_qty", "network_out_gb", "cost_usd"):
-        out[col] = out[col].astype(float).clip(lower=0.0)
+    for col in ("usage_qty", "network_out_gb"):
+        out[col] = out[col].astype(float).fillna(0.0).clip(lower=0.0)
+
+    out["cost_usd"] = out["cost_usd"].astype(float)
+    delayed_mask = out["cost_usd"].isna()
+    if "is_billing_delayed" in out.columns:
+        delayed_mask = delayed_mask | out["is_billing_delayed"].fillna(False).astype(bool)
+    out["is_billing_delayed"] = delayed_mask
+
+    if out["cost_usd"].isna().any():
+        filled_cost = (
+            out.groupby("resource_id")["cost_usd"]
+            .transform(lambda series: series.ffill().bfill())
+        )
+        out["cost_usd"] = filled_cost.fillna(0.0)
+    out["cost_usd"] = out["cost_usd"].clip(lower=0.0)
 
     out["cpu_utilization_pct"] = out["cpu_utilization_pct"].astype(float).clip(0.0, 100.0)
 
