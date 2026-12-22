@@ -164,6 +164,24 @@ def threshold_sweep_report(
     return pd.DataFrame(rows)
 
 
+def compute_interval_coverage(
+    y_true: np.ndarray | pd.Series,
+    lower_bound: np.ndarray | pd.Series,
+    upper_bound: np.ndarray | pd.Series,
+) -> float:
+    """Return percentage (0-100) of actual values falling inside [lower_bound, upper_bound]."""
+    actual = np.asarray(y_true, dtype=float)
+    lower = np.asarray(lower_bound, dtype=float)
+    upper = np.asarray(upper_bound, dtype=float)
+    if len(actual) == 0 or not (len(actual) == len(lower) == len(upper)):
+        raise ValueError("y_true, lower_bound, and upper_bound must be non-empty and equal length")
+    if (lower > upper).any():
+        raise ValueError("lower_bound cannot exceed upper_bound")
+
+    covered = (actual >= lower) & (actual <= upper)
+    return round(float(np.mean(covered) * 100.0), 2)
+
+
 if __name__ == "__main__":
     from cloud_cost_guard.data.preprocess import chronological_split
     from cloud_cost_guard.models.anomaly_detector import (

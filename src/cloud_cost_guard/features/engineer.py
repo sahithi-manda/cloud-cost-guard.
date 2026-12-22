@@ -133,6 +133,73 @@ def build_daily_forecast_features(daily_df: pd.DataFrame) -> pd.DataFrame:
     return out.dropna(subset=["spend_lag_1d"]).reset_index(drop=True)
 
 
+DEFAULT_SERVICE_LIMITS: dict[str, tuple[float, str]] = {
+    "EC2": (750.0, "additive"),
+    "RDS": (750.0, "additive"),
+    "S3": (5.0, "additive"),
+    "Lambda": (1.0, "additive"),
+    "EKS": (750.0, "additive"),
+}
+
+
+def build_daily_service_features(
+    clean_df: pd.DataFrame,
+    service_limits: dict[str, tuple[float, str]] = DEFAULT_SERVICE_LIMITS,
+) -> pd.DataFrame:
+    """Build daily per-service quota tracking and growth features."""
+    if clean_df.empty:
+        raise ValueError("Cannot engineer daily service features on an empty DataFrame")
+
+    work = clean_df.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"], utc=True)
+    work["date"] = work["timestamp"].dt.floor("D")
+
+    frames: list[pd.DataFrame] = []
+    for svc, group in work.groupby("service"):
+        svc_name = str(svc)
+        limit, metric_type = service_limits.get(svc_name, (0.0, "additive"))
+        agg_fn = "max" if metric_type == "gauge" else "sum"
+
+        daily = (
+            group.groupby("date", as_index=False)
+            .agg(daily_usage=("usage_qty", agg_fn), daily_cost_usd=("cost_usd", "sum"))
+            .sort_values("date")
+            .reset_index(drop=True)
+        )
+        daily["service"] = svc_name
+        daily["day_of_week"] = daily["date"].dt.day_of_week.astype(int)
+        daily["cumulative_usage"] = (
+            daily["daily_usage"]
+            if metric_type == "gauge"
+            else daily["daily_usage"].cumsum()
+        ).round(4)
+
+        prev_usage = daily["daily_usage"].shift(1)
+        daily["usage_growth_rate"] = np.round(
+            np.where(prev_usage > 1e-9, (daily["daily_usage"] - prev_usage) / prev_usage, 0.0),
+            4,
+        )
+        daily["usage_roll_mean_7d"] = (
+            prev_usage.rolling(window=7, min_periods=1).mean().fillna(daily["daily_usage"]).round(4)
+        )
+        daily["usage_roll_std_7d"] = (
+            prev_usage.rolling(window=7, min_periods=2).std().fillna(0.0).round(4)
+        )
+
+        if limit > 0.0:
+            daily["monthly_limit"] = limit
+            daily["remaining_quota"] = np.maximum(limit - daily["cumulative_usage"], 0.0).round(4)
+            daily["utilization_pct"] = ((daily["cumulative_usage"] / limit) * 100.0).round(2)
+        else:
+            daily["monthly_limit"] = np.nan
+            daily["remaining_quota"] = np.nan
+            daily["utilization_pct"] = np.nan
+
+        frames.append(daily)
+
+    return pd.concat(frames, ignore_index=True).sort_values(["date", "service"]).reset_index(drop=True)
+
+
 def run_feature_pipeline(
     processed_dir: Path | str = "data/processed",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:

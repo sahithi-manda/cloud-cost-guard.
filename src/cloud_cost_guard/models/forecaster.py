@@ -126,6 +126,46 @@ class SeasonalNaiveForecaster:
         )
 
 
+class MovingAverageForecaster:
+    """Baseline forecaster predicting future spend as the trailing window mean."""
+
+    def __init__(self, window: int = 7) -> None:
+        if window < 1:
+            raise ValueError("window must be >= 1")
+        self.window = window
+        self._moving_avg: float | None = None
+        self._last_date: pd.Timestamp | None = None
+
+    def fit(
+        self,
+        daily_df: pd.DataFrame,
+        date_col: str = "date",
+        target_col: str = "total_cost_usd",
+    ) -> MovingAverageForecaster:
+        if daily_df.empty:
+            raise ValueError("Cannot fit on an empty DataFrame")
+        ordered = daily_df.sort_values(date_col).reset_index(drop=True)
+        values = ordered[target_col].to_numpy(dtype=float)
+
+        self._moving_avg = float(np.mean(values[-min(len(values), self.window) :]))
+        self._last_date = pd.to_datetime(ordered[date_col].iloc[-1], utc=True)
+        return self
+
+    def predict(self, horizon: int) -> pd.DataFrame:
+        if self._moving_avg is None or self._last_date is None:
+            raise RuntimeError("Model must be fitted before calling predict()")
+        if horizon <= 0:
+            raise ValueError("horizon must be positive")
+
+        preds = np.full(horizon, max(0.0, self._moving_avg), dtype=float)
+        return pd.DataFrame(
+            {
+                "date": _future_dates(self._last_date, horizon),
+                "predicted_cost_usd": np.round(preds, 4),
+            }
+        )
+
+
 class HoltWintersForecaster:
     """Additive Holt-Winters exponential smoothing forecaster for daily cloud spend."""
 

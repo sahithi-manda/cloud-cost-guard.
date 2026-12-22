@@ -5,6 +5,7 @@ from cloud_cost_guard.data.generator import generate_usage_dataset
 from cloud_cost_guard.data.preprocess import clean_usage_data
 from cloud_cost_guard.models.free_tier import (
     FreeTierQuota,
+    ServiceEntitlement,
     forecast_all_free_tier_services,
     forecast_service_exhaustion,
 )
@@ -69,3 +70,126 @@ def test_free_tier_gauge_mode_uses_latest_snapshot_not_cumulative_sum() -> None:
     assert result.daily_burn_rate == pytest.approx(0.2)
     assert result.expected_days_remaining == pytest.approx(7.0)
     assert result.status == "AT_RISK"
+    assert result.confidence == "low"
+    assert result.predicted_usage_7_days == pytest.approx(5.0)
+    assert result.predicted_usage_30_days == pytest.approx(9.6)
+    assert "(4 days)" in result.data_period
+
+
+def test_entitlements_override_limits_support_gauge_and_not_applicable() -> None:
+    df = pd.DataFrame(
+        [
+            {
+                "timestamp": "2026-06-01T00:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "i-01",
+                "usage_qty": 24.0,
+                "usage_unit": "instance-hours",
+                "cpu_utilization_pct": 40.0,
+                "network_out_gb": 1.0,
+                "cost_usd": 0.5,
+            },
+            {
+                "timestamp": "2026-06-01T00:00:00Z",
+                "account_id": "123456789012",
+                "service": "S3",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "b-01",
+                "usage_qty": 3.0,
+                "usage_unit": "GB",
+                "cpu_utilization_pct": None,
+                "network_out_gb": 0.5,
+                "cost_usd": 0.1,
+            },
+            {
+                "timestamp": "2026-06-02T00:00:00Z",
+                "account_id": "123456789012",
+                "service": "DataTransfer",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "nat-01",
+                "usage_qty": 20.0,
+                "usage_unit": "GB",
+                "cpu_utilization_pct": None,
+                "network_out_gb": 0.0,
+                "cost_usd": 1.8,
+            },
+        ]
+    )
+    clean_df = clean_usage_data(df)
+    entitlements = [
+        ServiceEntitlement(
+            service="EC2",
+            free_tier_type="none",
+            free_tier_applicable=False,
+            monthly_free_limit=None,
+        ),
+        ServiceEntitlement(
+            service="S3",
+            usage_unit="GB",
+            free_tier_type="12_month_free",
+            free_tier_applicable=True,
+            monthly_free_limit=10.0,
+            metric_type="gauge",
+        ),
+        ServiceEntitlement(
+            service="DataTransfer",
+            usage_unit="GB",
+            free_tier_type="always_free",
+            free_tier_applicable=True,
+            monthly_free_limit=100.0,
+            metric_type="additive",
+        ),
+    ]
+    forecasts = {f.service: f for f in forecast_all_free_tier_services(clean_df, entitlements=entitlements)}
+
+    assert forecasts["EC2"].status == "NOT_APPLICABLE"
+    assert forecasts["EC2"].monthly_limit == 0.0
+    assert "not applicable" in forecasts["EC2"].alert_message.lower()
+    assert forecasts["S3"].monthly_limit == pytest.approx(10.0)
+    assert forecasts["S3"].used_qty == pytest.approx(3.0)
+    assert forecasts["DataTransfer"].used_qty == pytest.approx(20.0)
+
+
+def test_per_row_metric_type_selects_gauge_vs_additive_automatically() -> None:
+    s3_gauge_df = clean_usage_data(
+        pd.DataFrame(
+            [
+                {
+                    "timestamp": "2026-06-01T00:00:00Z",
+                    "account_id": "123456789012",
+                    "service": "S3",
+                    "region": "us-east-1",
+                    "environment": "prod",
+                    "resource_id": "bucket-01",
+                    "usage_qty": 3.0,
+                    "usage_unit": "GB",
+                    "metric_type": "gauge",
+                    "cpu_utilization_pct": None,
+                    "network_out_gb": 0.0,
+                    "cost_usd": 0.07,
+                },
+                {
+                    "timestamp": "2026-06-02T00:00:00Z",
+                    "account_id": "123456789012",
+                    "service": "S3",
+                    "region": "us-east-1",
+                    "environment": "prod",
+                    "resource_id": "bucket-01",
+                    "usage_qty": 3.5,
+                    "usage_unit": "GB",
+                    "metric_type": "gauge",
+                    "cpu_utilization_pct": None,
+                    "network_out_gb": 0.0,
+                    "cost_usd": 0.08,
+                },
+            ]
+        )
+    )
+    by_svc = {f.service: f for f in forecast_all_free_tier_services(s3_gauge_df)}
+    assert by_svc["S3"].used_qty == pytest.approx(3.5)
+    assert by_svc["S3"].daily_burn_rate == pytest.approx(0.5)

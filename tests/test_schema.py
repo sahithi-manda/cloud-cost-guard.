@@ -75,3 +75,22 @@ def test_naive_timestamp_is_rejected() -> None:
         UsageRecord(
             **make_valid_ec2_payload(timestamp=datetime(2026, 1, 15, 14, 0))
         )
+
+
+def test_invalid_service_usage_unit_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="Invalid usage_unit"):
+        UsageRecord(**make_valid_ec2_payload(service=AWSService.EC2, usage_unit="GB"))
+
+
+def test_data_transfer_service_allows_gb_without_cpu() -> None:
+    record = UsageRecord(
+        **make_valid_ec2_payload(
+            service=AWSService.DATA_TRANSFER,
+            resource_id="nat-egress-prod",
+            usage_qty=12.5,
+            usage_unit="GB",
+            cpu_utilization_pct=None,
+        )
+    )
+    assert record.service == AWSService.DATA_TRANSFER
+    assert record.cpu_utilization_pct is None

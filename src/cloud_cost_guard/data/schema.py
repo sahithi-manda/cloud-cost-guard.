@@ -13,6 +13,7 @@ class AWSService(StrEnum):
     RDS = "RDS"
     LAMBDA = "Lambda"
     EKS = "EKS"
+    DATA_TRANSFER = "DataTransfer"
 
 
 class AWSRegion(StrEnum):
@@ -37,6 +38,15 @@ class AnomalyType(StrEnum):
 
 
 COMPUTE_SERVICES = frozenset({AWSService.EC2, AWSService.RDS, AWSService.EKS})
+
+EXPECTED_USAGE_UNITS: dict[AWSService, frozenset[str]] = {
+    AWSService.EC2: frozenset({"vCPU-hours", "instance-hours"}),
+    AWSService.S3: frozenset({"GB-month", "GB"}),
+    AWSService.RDS: frozenset({"DB-hours"}),
+    AWSService.LAMBDA: frozenset({"1M-requests", "requests"}),
+    AWSService.EKS: frozenset({"node-hours"}),
+    AWSService.DATA_TRANSFER: frozenset({"GB"}),
+}
 
 
 class UsageRecord(BaseModel):
@@ -66,6 +76,13 @@ class UsageRecord(BaseModel):
         if self.service in COMPUTE_SERVICES and self.cpu_utilization_pct is None:
             raise ValueError(
                 f"cpu_utilization_pct is required for compute service {self.service.value}"
+            )
+
+        allowed_units = EXPECTED_USAGE_UNITS.get(self.service)
+        if allowed_units and self.usage_unit not in allowed_units:
+            raise ValueError(
+                f"Invalid usage_unit '{self.usage_unit}' for {self.service.value}; "
+                f"expected one of {sorted(allowed_units)}"
             )
 
         if not self.is_anomaly and self.anomaly_type != AnomalyType.NONE:

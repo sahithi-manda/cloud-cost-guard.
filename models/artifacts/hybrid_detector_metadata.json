@@ -1,0 +1,27 @@
+{
+  "version": "v1",
+  "detector_class": "HybridCostGuardDetector",
+  "artifact_filename": "hybrid_detector.joblib",
+  "artifact_sha256": "5de1af993f54c9160240be311c88a9fc631872e0fa0d3bc12b2e7a4520eaf190",
+  "saved_at_utc": "2026-12-22T05:42:04.255511+00:00",
+  "feature_columns": [
+    "usage_qty",
+    "cpu_utilization_pct",
+    "has_cpu_metric",
+    "network_out_gb",
+    "cost_usd",
+    "hour_sin",
+    "hour_cos",
+    "is_weekend",
+    "cost_lag_1h",
+    "cost_lag_24h",
+    "cost_roll_mean_24h",
+    "cost_roll_std_24h",
+    "cost_zscore_24h",
+    "usage_ratio_24h",
+    "network_ratio_24h",
+    "cost_per_cpu"
+  ],
+  "train_rows": 2160,
+  "test_rows": 2160
+}

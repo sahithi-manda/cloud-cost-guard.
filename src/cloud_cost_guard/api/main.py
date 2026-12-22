@@ -3,38 +3,53 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import pandas as pd
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from cloud_cost_guard.data.generator import generate_usage_dataset
 from cloud_cost_guard.data.preprocess import (
     aggregate_daily_spend,
+    chronological_split,
     clean_usage_data,
 )
 from cloud_cost_guard.data.schema import (
     AWSRegion,
     AWSService,
+    AnomalyType,
     COMPUTE_SERVICES,
+    EXPECTED_USAGE_UNITS,
     Environment,
+)
+from cloud_cost_guard.evaluation.metrics import (
+    compute_interval_coverage,
+    evaluate_anomaly_report,
 )
 from cloud_cost_guard.features.engineer import build_hourly_features
 from cloud_cost_guard.models.anomaly_detector import (
     BaseAnomalyDetector,
     HybridCostGuardDetector,
+    IsolationForestDetector,
+    RollingMedianMADDetector,
+    ZScoreAnomalyDetector,
+    get_detector_metadata,
     load_detector,
 )
 from cloud_cost_guard.models.forecaster import (
     ARIMAForecaster,
     HoltWintersForecaster,
+    MovingAverageForecaster,
     RidgeRecursiveForecaster,
+    SeasonalNaiveForecaster,
     despike_training_series,
+    evaluate_forecast,
 )
 from cloud_cost_guard.models.free_tier import (
     FreeTierForecast,
+    ServiceEntitlement,
     forecast_all_free_tier_services,
 )
 from cloud_cost_guard.models.risk_scorer import (
@@ -52,9 +67,18 @@ DEFAULT_DAILY_PATH = Path("data/processed/daily_spend.csv")
 DEFAULT_REFERENCE_PATH = Path("data/processed/features_hourly.csv")
 
 
+def _coerce_iso_date_to_utc(value: Any) -> Any:
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            return f"{text}T00:00:00Z"
+    return value
+
+
 class HealthResponse(BaseModel):
     status: str
     detector_loaded: bool
+    model_version: str = "v1"
     daily_history_days: int
 
 
@@ -64,11 +88,25 @@ class DailySpendInput(BaseModel):
     date: datetime
     total_cost_usd: float = Field(ge=0.0)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_date_input(cls, raw: Any) -> Any:
+        if isinstance(raw, dict) and "date" in raw:
+            data = dict(raw)
+            data["date"] = _coerce_iso_date_to_utc(data["date"])
+            return data
+        return raw
+
 
 class ForecastRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    horizon: int = Field(default=7, ge=1, le=30)
+    horizon: int = Field(
+        default=7,
+        ge=1,
+        le=30,
+        validation_alias=AliasChoices("horizon", "horizon_days"),
+    )
     model: Literal["holt_winters", "ridge", "arima"] = "holt_winters"
     daily_history: Optional[list[DailySpendInput]] = Field(default=None, min_length=3)
 
@@ -91,37 +129,71 @@ class TelemetryRecordInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime
-    account_id: str = Field(pattern=r"^\d{12}$")
+    account_id: str = Field(min_length=1, max_length=64)
     service: AWSService
-    region: AWSRegion
-    environment: Environment
+    region: str = Field(default="us-east-1", min_length=1, max_length=32)
+    environment: Environment = Environment.PROD
     resource_id: str = Field(min_length=1, max_length=64)
     usage_qty: float = Field(ge=0.0)
     usage_unit: str = Field(min_length=1, max_length=32)
+    metric_type: Optional[Literal["additive", "gauge"]] = None
     cpu_utilization_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
     network_out_gb: float = Field(default=0.0, ge=0.0)
     cost_usd: Optional[float] = Field(default=None, ge=0.0)
     is_billing_delayed: bool = False
+    billing_period: Optional[str] = None
+    usage_type: Optional[str] = None
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_daily_aliases(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if "timestamp" not in data and "date" in data:
+            data["timestamp"] = _coerce_iso_date_to_utc(data.pop("date"))
+        elif "timestamp" in data:
+            data["timestamp"] = _coerce_iso_date_to_utc(data["timestamp"])
+        if "usage_qty" not in data and "usage_amount" in data:
+            data["usage_qty"] = data.pop("usage_amount")
+        if "cpu_utilization_pct" not in data and "avg_cpu_utilization" in data:
+            data["cpu_utilization_pct"] = data.pop("avg_cpu_utilization")
+        return data
 
     @model_validator(mode="after")
     def validate_compute_cpu(self) -> TelemetryRecordInput:
+        if self.is_billing_delayed and self.cost_usd is not None:
+            raise ValueError("cost_usd must be null when is_billing_delayed is True")
         if self.service in COMPUTE_SERVICES and self.cpu_utilization_pct is None:
             raise ValueError(
                 f"cpu_utilization_pct is required for compute service {self.service.value}"
+            )
+        allowed_units = EXPECTED_USAGE_UNITS.get(self.service)
+        if allowed_units and self.usage_unit not in allowed_units:
+            raise ValueError(
+                f"Invalid usage_unit '{self.usage_unit}' for {self.service.value}; "
+                f"expected one of {sorted(allowed_units)}"
             )
         return self
 
 
 class AnomaliesRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    records: list[TelemetryRecordInput] = Field(min_length=1)
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
 
 
 class DetectRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    records: list[TelemetryRecordInput] = Field(min_length=1)
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
     min_hours: int = Field(default=1, ge=1)
     min_waste_usd: float = Field(default=0.0, ge=0.0)
 
@@ -134,6 +206,7 @@ class DetectionItem(BaseModel):
     predicted_anomaly: bool
     predicted_type: str
     anomaly_score: float
+    reason: str
 
 
 class AnomaliesResponse(BaseModel):
@@ -150,10 +223,14 @@ class DetectResponse(BaseModel):
 
 
 class FreeTierRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    records: list[TelemetryRecordInput] = Field(min_length=1)
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
     billing_cycle_days: int = Field(default=30, ge=1, le=31)
+    entitlements: Optional[list[ServiceEntitlement]] = None
 
 
 class FreeTierResponse(BaseModel):
@@ -163,10 +240,62 @@ class FreeTierResponse(BaseModel):
 
 
 class DriftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
+    ks_threshold: float = Field(default=0.20, gt=0.0, le=1.0)
+
+
+class UsageForecastRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
+    service: Optional[AWSService] = None
+    billing_cycle_days: int = Field(default=30, ge=1, le=31)
+    entitlements: Optional[list[ServiceEntitlement]] = None
+
+
+class EvaluateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    records: list[TelemetryRecordInput] = Field(min_length=1)
-    ks_threshold: float = Field(default=0.20, gt=0.0, le=1.0)
+    train_ratio: float = Field(default=0.8, gt=0.5, lt=0.95)
+
+
+class ForecastModelEvalItem(BaseModel):
+    model: str
+    mae: float
+    rmse: float
+    mape_pct: float
+    interval_coverage_pct: Optional[float] = None
+
+
+class AnomalyModelEvalItem(BaseModel):
+    model: str
+    tp: int
+    fp: int
+    tn: int
+    fn: int
+    precision: float
+    recall: float
+    f1: float
+    pr_auc: float
+    roc_auc: float
+
+
+class EvaluateResponse(BaseModel):
+    forecast_train_days: int
+    forecast_test_days: int
+    best_forecast_model: str
+    forecast_results: list[ForecastModelEvalItem]
+    anomaly_test_rows: int
+    best_anomaly_model: str
+    anomaly_results: list[AnomalyModelEvalItem]
 
 
 class DemoReportResponse(BaseModel):
@@ -245,6 +374,33 @@ def _run_forecast(
     )
 
 
+def _build_detection_reason(row: pd.Series) -> str:
+    if not bool(row["predicted_anomaly"]):
+        return "Within expected baseline."
+    pred_type = str(row["predicted_type"])
+    cost = float(row["cost_usd"])
+    cpu = float(row["cpu_utilization_pct"])
+    usage_ratio = float(row.get("usage_ratio_24h", 1.0))
+    net_ratio = float(row.get("network_ratio_24h", 1.0))
+    zscore = float(row.get("cost_zscore_24h", 0.0))
+
+    reasons = {
+        AnomalyType.IDLE_RESOURCE.value: (
+            f"Idle compute resource: CPU at {cpu:.1f}% while incurring ${cost:.2f}/hr."
+        ),
+        AnomalyType.CRYPTO_MINING_SPIKE.value: (
+            f"Compute spike: CPU at {cpu:.1f}% alongside {usage_ratio:.1f}x baseline usage."
+        ),
+        AnomalyType.STORAGE_RUNAWAY.value: (
+            f"Storage/egress surge: network ratio {net_ratio:.1f}x and cost z-score {zscore:.2f}."
+        ),
+        AnomalyType.AUTOSCALING_BURST.value: (
+            f"Usage increased {usage_ratio:.1f}x vs 24h rolling baseline (cost z-score {zscore:.2f})."
+        ),
+    }
+    return reasons.get(pred_type, f"Anomalous usage detected (score {float(row['anomaly_score']):.3f}).")
+
+
 def _run_detection(
     detector_obj: BaseAnomalyDetector | None,
     records: list[TelemetryRecordInput],
@@ -266,10 +422,46 @@ def _run_detection(
             predicted_anomaly=bool(row["predicted_anomaly"]),
             predicted_type=str(row["predicted_type"]),
             anomaly_score=round(float(row["anomaly_score"]), 4),
+            reason=_build_detection_reason(row),
         )
         for _, row in annotated.iterrows()
     ]
     return annotated, detections
+
+
+def _compute_free_tier_response(
+    records: list[TelemetryRecordInput],
+    billing_cycle_days: int,
+    entitlements: list[ServiceEntitlement] | None = None,
+    service_filter: AWSService | None = None,
+) -> FreeTierResponse:
+    raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in records])
+    clean_df = clean_usage_data(raw_df)
+    if service_filter is not None:
+        clean_df = clean_df[clean_df["service"] == service_filter.value]
+        if clean_df.empty:
+            raise HTTPException(
+                status_code=400,
+                detail=f"No telemetry records found for service {service_filter.value}.",
+            )
+    forecasts = forecast_all_free_tier_services(
+        clean_df,
+        billing_cycle_days=billing_cycle_days,
+        entitlements=entitlements,
+    )
+    if service_filter is not None:
+        accepted = (
+            {"DataTransfer", "DATA_TRANSFER"}
+            if service_filter == AWSService.DATA_TRANSFER
+            else {service_filter.value}
+        )
+        forecasts = [item for item in forecasts if item.service in accepted]
+    at_risk = sum(1 for item in forecasts if item.status in {"AT_RISK", "EXCEEDED"})
+    return FreeTierResponse(
+        services_tracked=len(forecasts),
+        at_risk_or_exceeded_count=at_risk,
+        forecasts=forecasts,
+    )
 
 
 def create_app(
@@ -284,6 +476,8 @@ def create_app(
         application.state.detector = (
             detector if detector is not None else _load_default_detector()
         )
+        meta = get_detector_metadata(DEFAULT_MODEL_PATH) if detector is None else None
+        application.state.model_version = str(meta["version"]) if meta and "version" in meta else "v1"
         application.state.daily_df = (
             daily_df.copy() if daily_df is not None else _load_default_daily_df()
         )
@@ -326,6 +520,7 @@ def create_app(
         return HealthResponse(
             status="ok" if det is not None else "initializing",
             detector_loaded=det is not None,
+            model_version=str(getattr(application.state, "model_version", "v1")),
             daily_history_days=int(len(daily)) if daily is not None else 0,
         )
 
@@ -410,16 +605,18 @@ def create_app(
 
     @ml_router.post("/free-tier", response_model=FreeTierResponse)
     def ml_free_tier(req: FreeTierRequest) -> FreeTierResponse:
-        raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in req.records])
-        clean_df = clean_usage_data(raw_df)
-        forecasts = forecast_all_free_tier_services(
-            clean_df, billing_cycle_days=req.billing_cycle_days
+        return _compute_free_tier_response(
+            records=req.records,
+            billing_cycle_days=req.billing_cycle_days,
+            entitlements=req.entitlements,
         )
-        at_risk = sum(1 for item in forecasts if item.status in {"AT_RISK", "EXCEEDED"})
-        return FreeTierResponse(
-            services_tracked=len(forecasts),
-            at_risk_or_exceeded_count=at_risk,
-            forecasts=forecasts,
+
+    @ml_router.post("/free-tier-prediction", response_model=FreeTierResponse)
+    def ml_free_tier_prediction(req: FreeTierRequest) -> FreeTierResponse:
+        return _compute_free_tier_response(
+            records=req.records,
+            billing_cycle_days=req.billing_cycle_days,
+            entitlements=req.entitlements,
         )
 
     @ml_router.post("/risk-score", response_model=RiskScoreReport)
@@ -438,6 +635,102 @@ def create_app(
         raw_df = pd.DataFrame([rec.model_dump(mode="json") for rec in req.records])
         current_df = build_hourly_features(clean_usage_data(raw_df))
         return detect_data_drift(ref_df, current_df, ks_threshold=req.ks_threshold)
+
+    @ml_router.post("/usage-forecast", response_model=FreeTierResponse)
+    def ml_usage_forecast(req: UsageForecastRequest) -> FreeTierResponse:
+        return _compute_free_tier_response(
+            records=req.records,
+            billing_cycle_days=req.billing_cycle_days,
+            entitlements=req.entitlements,
+            service_filter=req.service,
+        )
+
+    @ml_router.post("/evaluate", response_model=EvaluateResponse)
+    def ml_evaluate(req: EvaluateRequest) -> EvaluateResponse:
+        daily_df: pd.DataFrame | None = getattr(application.state, "daily_df", None)
+        ref_df: pd.DataFrame | None = getattr(application.state, "reference_df", None)
+        if daily_df is None or len(daily_df) < 10 or ref_df is None or len(ref_df) < 48:
+            raise HTTPException(
+                status_code=400,
+                detail="Insufficient daily or hourly history available for model evaluation.",
+            )
+
+        train_d, test_d = chronological_split(daily_df, train_ratio=req.train_ratio, time_col="date")
+        clean_train_d = despike_training_series(train_d)
+        horizon = len(test_d)
+        y_true_d = test_d["total_cost_usd"]
+
+        fc_candidates = [
+            ("seasonal_naive", SeasonalNaiveForecaster(7).fit(train_d)),
+            ("moving_average_7d", MovingAverageForecaster(7).fit(clean_train_d)),
+            ("holt_winters", HoltWintersForecaster(7).fit(clean_train_d)),
+            ("ridge_recursive", RidgeRecursiveForecaster(alpha=1.0).fit(clean_train_d)),
+            ("arima", ARIMAForecaster(seasonal_periods=7).fit(clean_train_d)),
+        ]
+        fc_results: list[ForecastModelEvalItem] = []
+        for model_name, fc_model in fc_candidates:
+            pred_df = fc_model.predict(horizon)
+            m = evaluate_forecast(y_true_d, pred_df["predicted_cost_usd"])
+            coverage = (
+                compute_interval_coverage(y_true_d, pred_df["lower_bound"], pred_df["upper_bound"])
+                if {"lower_bound", "upper_bound"}.issubset(pred_df.columns)
+                else None
+            )
+            fc_results.append(
+                ForecastModelEvalItem(
+                    model=model_name,
+                    mae=m.mae,
+                    rmse=m.rmse,
+                    mape_pct=m.mape_pct,
+                    interval_coverage_pct=coverage,
+                )
+            )
+        best_fc = min(fc_results, key=lambda item: item.mae).model
+
+        train_h, test_h = chronological_split(ref_df, train_ratio=0.5, time_col="timestamp")
+        if "is_anomaly" not in test_h.columns or test_h["is_anomaly"].nunique() < 2:
+            raise HTTPException(
+                status_code=400,
+                detail="Reference evaluation split lacks both normal and anomalous labels.",
+            )
+
+        y_true_h = test_h["is_anomaly"]
+        det_candidates = [
+            ("z_score", ZScoreAnomalyDetector(z_threshold=3.0).fit(train_h)),
+            ("rolling_median_mad", RollingMedianMADDetector(window=24, z_threshold=3.5).fit(train_h)),
+            ("isolation_forest", IsolationForestDetector(contamination=0.03).fit(train_h)),
+            ("hybrid_cost_guard", HybridCostGuardDetector(contamination=0.025).fit(train_h)),
+        ]
+        anom_results: list[AnomalyModelEvalItem] = []
+        for det_name, det_model in det_candidates:
+            rep = evaluate_anomaly_report(
+                y_true_h, det_model.predict(test_h), det_model.score_samples(test_h)
+            )
+            anom_results.append(
+                AnomalyModelEvalItem(
+                    model=det_name,
+                    tp=rep.tp,
+                    fp=rep.fp,
+                    tn=rep.tn,
+                    fn=rep.fn,
+                    precision=rep.precision,
+                    recall=rep.recall,
+                    f1=rep.f1,
+                    pr_auc=rep.pr_auc,
+                    roc_auc=rep.roc_auc,
+                )
+            )
+        best_anom = max(anom_results, key=lambda item: item.f1).model
+
+        return EvaluateResponse(
+            forecast_train_days=len(train_d),
+            forecast_test_days=len(test_d),
+            best_forecast_model=best_fc,
+            forecast_results=fc_results,
+            anomaly_test_rows=len(test_h),
+            best_anomaly_model=best_anom,
+            anomaly_results=anom_results,
+        )
 
     application.include_router(ml_router)
     return application

@@ -7,6 +7,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
 from cloud_cost_guard.config import HOURS_PER_MONTH
+from cloud_cost_guard.data.preprocess import infer_step_hours
 from cloud_cost_guard.data.schema import AnomalyType
 
 
@@ -38,6 +39,7 @@ class CostRecommendation:
     estimated_monthly_savings_usd: float
     first_seen: str
     last_seen: str
+    savings_estimated: bool = True
 
 
 PLAYBOOKS: dict[str, ActionPlaybook] = {
@@ -101,7 +103,11 @@ def _compute_severity(monthly_savings_usd: float, incident_type: str) -> str:
     return "low"
 
 
-def _estimate_savings(group: pd.DataFrame, incident_type: str) -> tuple[float, float]:
+def _estimate_savings(
+    group: pd.DataFrame,
+    incident_type: str,
+    step_hours: float = 1.0,
+) -> tuple[float, float]:
     costs = group["cost_usd"].to_numpy(dtype=float)
     if incident_type == AnomalyType.IDLE_RESOURCE.value:
         waste_series = costs
@@ -110,14 +116,20 @@ def _estimate_savings(group: pd.DataFrame, incident_type: str) -> tuple[float, f
         waste_series = np.maximum(costs - baselines, 0.0)
 
     observed_waste = float(np.sum(waste_series))
-    monthly_savings = float(np.mean(waste_series) * HOURS_PER_MONTH)
+    monthly_multiplier = HOURS_PER_MONTH / max(step_hours, 1.0)
+    monthly_savings = float(np.mean(waste_series) * monthly_multiplier)
     return round(observed_waste, 2), round(monthly_savings, 2)
 
 
-def _build_drivers(group: pd.DataFrame, hours: int) -> tuple[tuple[str, ...], dict[str, float]]:
+def _build_drivers(
+    group: pd.DataFrame,
+    hours: int,
+    step_hours: float = 1.0,
+) -> tuple[tuple[str, ...], dict[str, float]]:
     avg_cost = float(group["cost_usd"].mean())
     baseline_cost = max(float(group["cost_roll_mean_24h"].mean()), 1e-4)
     cost_multiplier = avg_cost / baseline_cost
+    unit = "/day" if step_hours >= 20.0 else "/hr"
 
     has_cpu = int(group["has_cpu_metric"].iloc[0]) == 1
     avg_cpu = float(group["cpu_utilization_pct"].mean()) if has_cpu else 0.0
@@ -126,7 +138,7 @@ def _build_drivers(group: pd.DataFrame, hours: int) -> tuple[tuple[str, ...], di
     max_score = float(group["anomaly_score"].max())
 
     drivers = [
-        f"Spend averaged ${avg_cost:.2f}/hr vs ${baseline_cost:.2f}/hr 24h baseline ({cost_multiplier:.1f}x)",
+        f"Spend averaged ${avg_cost:.2f}{unit} vs ${baseline_cost:.2f}{unit} baseline ({cost_multiplier:.1f}x)",
         f"Peak outbound network ratio reached {max_net_ratio:.1f}x baseline",
         f"Peak ML anomaly score: {max_score:.3f} over {hours} flagged hour(s)",
     ]
@@ -169,15 +181,30 @@ def generate_recommendations(
     if flagged.empty:
         return []
 
+    step_hours = infer_step_hours(annotated_df["timestamp"]) if "timestamp" in annotated_df.columns else 1.0
+    hours_per_row = int(round(step_hours))
+
     recommendations: list[CostRecommendation] = []
     for (resource_id, incident_type), group in flagged.groupby(["resource_id", "predicted_type"]):
         inc_type = str(incident_type)
-        if inc_type == AnomalyType.NONE.value or len(group) < min_hours:
+        hours = int(len(group) * hours_per_row)
+        if inc_type == AnomalyType.NONE.value or hours < min_hours:
             continue
 
-        hours = int(len(group))
-        observed_waste, monthly_savings = _estimate_savings(group, inc_type)
-        drivers, metrics = _build_drivers(group, hours)
+        all_delayed = (
+            bool(group["is_billing_delayed"].astype(bool).all())
+            if "is_billing_delayed" in group.columns
+            else False
+        )
+        has_cost_data = (not all_delayed) and float(group["cost_usd"].sum()) > 0.0
+        if has_cost_data:
+            observed_waste, monthly_savings = _estimate_savings(group, inc_type, step_hours=step_hours)
+        else:
+            observed_waste, monthly_savings = 0.0, 0.0
+
+        drivers, metrics = _build_drivers(group, hours, step_hours=step_hours)
+        if not has_cost_data:
+            drivers = drivers + ("Cost savings omitted due to delayed or zero billing data.",)
         playbook = PLAYBOOKS.get(inc_type, DEFAULT_PLAYBOOK)
 
         first_seen = (
@@ -210,6 +237,7 @@ def generate_recommendations(
                 estimated_monthly_savings_usd=monthly_savings,
                 first_seen=first_seen,
                 last_seen=last_seen,
+                savings_estimated=has_cost_data,
             )
         )
 

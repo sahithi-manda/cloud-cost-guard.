@@ -3,20 +3,9 @@ import pandas as pd
 import pytest
 
 from cloud_cost_guard.models.forecaster import (
-    HoltWintersForecaster,
-    SeasonalNaiveForecaster,
-    evaluate_forecast,
-)
-from cloud_cost_guard.models.forecaster import (
-    HoltWintersForecaster,
-    RidgeRecursiveForecaster,
-    SeasonalNaiveForecaster,
-    despike_training_series,
-    evaluate_forecast,
-)
-from cloud_cost_guard.models.forecaster import (
     ARIMAForecaster,
     HoltWintersForecaster,
+    MovingAverageForecaster,
     RidgeRecursiveForecaster,
     SeasonalNaiveForecaster,
     despike_training_series,
@@ -136,3 +125,10 @@ def test_holt_winters_short_series_fallback_and_validation() -> None:
     tiny_df = _make_synthetic_daily_series(days=2)
     with pytest.raises(ValueError, match="at least 3 days"):
         HoltWintersForecaster().fit(tiny_df)
+
+
+def test_moving_average_forecaster_predicts_trailing_mean() -> None:
+    dates = pd.date_range("2026-01-01", periods=5, freq="D", tz="UTC")
+    df = pd.DataFrame({"date": dates, "total_cost_usd": [10.0, 20.0, 30.0, 40.0, 50.0]})
+    preds = MovingAverageForecaster(window=3).fit(df).predict(horizon=2)
+    assert preds["predicted_cost_usd"].tolist() == [40.0, 40.0]

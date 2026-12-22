@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import joblib
 import numpy as np
@@ -12,6 +16,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from cloud_cost_guard.config import DEFAULT_SEED
+from cloud_cost_guard.data.preprocess import infer_step_hours
 from cloud_cost_guard.data.schema import AnomalyType
 from cloud_cost_guard.features.engineer import ANOMALY_FEATURE_COLUMNS
 
@@ -90,6 +95,63 @@ class ZScoreAnomalyDetector(BaseAnomalyDetector):
     def score_samples(self, df: pd.DataFrame) -> np.ndarray:
         self._require_columns(df, (self.feature_col,))
         return np.abs(df[self.feature_col].to_numpy(dtype=float))
+
+    def predict(self, df: pd.DataFrame) -> np.ndarray:
+        return self.score_samples(df) >= self.z_threshold
+
+
+class RollingMedianMADDetector(BaseAnomalyDetector):
+    """Robust statistical detector using causal rolling median and MAD."""
+
+    def __init__(
+        self,
+        window: int = 24,
+        z_threshold: float = 3.5,
+        target_col: str = "cost_usd",
+    ) -> None:
+        if window < 3:
+            raise ValueError("window must be >= 3")
+        if z_threshold <= 0.0:
+            raise ValueError("z_threshold must be positive")
+        self.window = window
+        self.z_threshold = z_threshold
+        self.target_col = target_col
+
+    def fit(self, df: pd.DataFrame) -> RollingMedianMADDetector:
+        self._require_columns(df, (self.target_col,))
+        return self
+
+    def score_samples(self, df: pd.DataFrame) -> np.ndarray:
+        self._require_columns(df, (self.target_col,))
+        work = df[[self.target_col]].copy()
+        work[self.target_col] = work[self.target_col].astype(float)
+
+        if {"timestamp", "resource_id"}.issubset(df.columns):
+            work["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+            work["resource_id"] = df["resource_id"]
+            ordered = work.sort_values(["resource_id", "timestamp"])
+            groups = ordered.groupby("resource_id", sort=False)[self.target_col]
+            roll_med = groups.transform(
+                lambda s: s.shift(1).rolling(self.window, min_periods=3).median()
+            )
+            roll_mad = groups.transform(
+                lambda s: s.shift(1)
+                .rolling(self.window, min_periods=3)
+                .apply(lambda w: float(np.median(np.abs(w - np.median(w)))), raw=True)
+            )
+            vals = ordered[self.target_col]
+            raw_scores = (0.6745 * (vals - roll_med).abs() / np.maximum(roll_mad, 0.01)).fillna(0.0)
+            return raw_scores.reindex(df.index).to_numpy(dtype=float)
+
+        series = work[self.target_col]
+        roll_med = series.shift(1).rolling(self.window, min_periods=3).median()
+        roll_mad = (
+            series.shift(1)
+            .rolling(self.window, min_periods=3)
+            .apply(lambda w: float(np.median(np.abs(w - np.median(w)))), raw=True)
+        )
+        raw_scores = (0.6745 * (series - roll_med).abs() / np.maximum(roll_mad, 0.01)).fillna(0.0)
+        return raw_scores.to_numpy(dtype=float)
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
         return self.score_samples(df) >= self.z_threshold
@@ -183,10 +245,13 @@ class HybridCostGuardDetector(BaseAnomalyDetector):
         paying_cost = df["cost_usd"].to_numpy(dtype=float) > 0.0
         point_idle = has_cpu & (cpu_vals <= self.idle_cpu_threshold) & paying_cost
 
+        step_hours = infer_step_hours(df["timestamp"]) if "timestamp" in df.columns else 1.0
+        effective_window = max(1, int(np.ceil(self.idle_min_hours / step_hours)))
+
         if (
-            self.idle_min_hours > 1
+            effective_window > 1
             and {"timestamp", "resource_id"}.issubset(df.columns)
-            and int(df.groupby("resource_id").size().max()) >= self.idle_min_hours
+            and int(df.groupby("resource_id").size().max()) >= effective_window
         ):
             work = pd.DataFrame(
                 {
@@ -201,8 +266,8 @@ class HybridCostGuardDetector(BaseAnomalyDetector):
                 work.groupby("resource_id", sort=False)["_point_idle"]
                 .transform(
                     lambda s: s.rolling(
-                        window=self.idle_min_hours,
-                        min_periods=self.idle_min_hours,
+                        window=effective_window,
+                        min_periods=effective_window,
                     ).min()
                 )
                 .fillna(0)
@@ -262,24 +327,80 @@ class HybridCostGuardDetector(BaseAnomalyDetector):
         return out
 
 
-def save_detector(detector: BaseAnomalyDetector, output_path: Path | str) -> Path:
-    """Persist a fitted anomaly detector artifact to disk using joblib."""
+def _compute_sha256(file_path: Path) -> str:
+    """Compute the SHA-256 hex digest of a model artifact file."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _metadata_path_for(model_path: Path) -> Path:
+    return model_path.with_name(f"{model_path.stem}_metadata.json")
+
+
+def get_detector_metadata(model_path: Path | str) -> dict[str, Any] | None:
+    """Return companion metadata JSON for a persisted detector, if present."""
+    meta_path = _metadata_path_for(Path(model_path))
+    if not meta_path.exists():
+        return None
+    return dict(json.loads(meta_path.read_text(encoding="utf-8")))
+
+
+def save_detector(
+    detector: BaseAnomalyDetector,
+    output_path: Path | str,
+    version: str = "v1",
+    metadata: dict[str, Any] | None = None,
+) -> Path:
+    """Persist a fitted anomaly detector and its SHA-256 integrity metadata."""
     if type(detector).__module__ == "__main__":
         raise ValueError(
             "Cannot serialize a detector created from '__main__'. "
             "Import the class from 'cloud_cost_guard.models.anomaly_detector' first."
         )
+    clean_version = version.strip()
+    if not clean_version or any(ch in clean_version for ch in ("/", "\\", "..", " ")):
+        raise ValueError(f"Invalid model version identifier: '{version}'")
+
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(detector, target)
+
+    sha256_hex = _compute_sha256(target)
+    payload: dict[str, Any] = {
+        "version": clean_version,
+        "detector_class": type(detector).__name__,
+        "artifact_filename": target.name,
+        "artifact_sha256": sha256_hex,
+        "saved_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    if metadata:
+        payload.update(metadata)
+    _metadata_path_for(target).write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return target
 
 
-def load_detector(model_path: Path | str) -> BaseAnomalyDetector:
-    """Load a persisted anomaly detector artifact from disk."""
+def load_detector(
+    model_path: Path | str,
+    verify_integrity: bool = True,
+) -> BaseAnomalyDetector:
+    """Load a persisted anomaly detector after verifying SHA-256 metadata if present."""
     path = Path(model_path)
     if not path.exists():
         raise FileNotFoundError(f"Detector model not found at {path}")
+
+    meta = get_detector_metadata(path)
+    if verify_integrity and meta is not None:
+        expected_sha = str(meta.get("artifact_sha256", ""))
+        actual_sha = _compute_sha256(path)
+        if not expected_sha or actual_sha != expected_sha:
+            raise ValueError(
+                f"Detector artifact integrity check failed for {path.name}: "
+                f"expected SHA-256 {expected_sha}, got {actual_sha}"
+            )
+
     return joblib.load(path)
 
 
@@ -310,7 +431,16 @@ if __name__ == "__main__":
         print(f"{name:18s} -> {eval_predictions(y_test, preds)}")
 
     hybrid = detectors[-1][1]
-    persist_detector(hybrid, "models/artifacts/hybrid_detector.joblib")
+    persist_detector(
+        hybrid,
+        "models/artifacts/hybrid_detector.joblib",
+        version="v1",
+        metadata={
+            "feature_columns": list(ANOMALY_FEATURE_COLUMNS),
+            "train_rows": int(len(train_df)),
+            "test_rows": int(len(test_df)),
+        },
+    )
     print("\nPredicted incident breakdown on holdout test set:")
     annotated = hybrid.detect(test_df)
     print(annotated.loc[annotated["predicted_anomaly"], "predicted_type"].value_counts())

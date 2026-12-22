@@ -9,8 +9,10 @@ from cloud_cost_guard.models.anomaly_detector import (
     BaseAnomalyDetector,
     HybridCostGuardDetector,
     IsolationForestDetector,
+    RollingMedianMADDetector,
     ZScoreAnomalyDetector,
     evaluate_anomaly_predictions,
+    get_detector_metadata,
     load_detector,
     save_detector,
 )
@@ -130,3 +132,27 @@ def test_save_detector_rejects_main_module(tmp_path: Path) -> None:
     main_cls = type("MainOnlyDetector", (BaseAnomalyDetector,), {"__module__": "__main__"})
     with pytest.raises(ValueError, match="__main__"):
         save_detector(main_cls(), tmp_path / "bad.joblib")
+
+
+def test_rolling_median_mad_detector_flags_spike() -> None:
+    df = pd.DataFrame({"cost_usd": [1.0, 1.1, 0.9, 1.0, 1.05, 0.95, 10.0]})
+    det = RollingMedianMADDetector(window=5, z_threshold=3.5).fit(df)
+    preds = det.predict(df)
+    assert not preds[:-1].any()
+    assert preds[-1]
+
+
+def test_save_and_load_verifies_sha256_integrity(tmp_path: Path) -> None:
+    df = _make_synthetic_feature_df(n_normal=40)
+    det = HybridCostGuardDetector(contamination=0.05, random_state=42).fit(df)
+
+    model_file = tmp_path / "artifacts" / "hybrid.joblib"
+    save_detector(det, model_file, version="v2", metadata={"source": "unit_test"})
+    meta = get_detector_metadata(model_file)
+    assert meta is not None
+    assert meta["version"] == "v2"
+    assert len(meta["artifact_sha256"]) == 64
+
+    model_file.write_bytes(b"corrupted-artifact-bytes")
+    with pytest.raises(ValueError, match="integrity check failed"):
+        load_detector(model_file)

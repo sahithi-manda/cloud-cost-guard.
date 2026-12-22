@@ -9,6 +9,7 @@ from cloud_cost_guard.features.engineer import (
     FORECAST_FEATURE_COLUMNS,
     add_cyclical_time_features,
     build_daily_forecast_features,
+    build_daily_service_features,
     build_hourly_features,
 )
 
@@ -112,3 +113,16 @@ def test_build_daily_forecast_features_uses_strictly_past_lags() -> None:
     # Day index 4 (spend=50) should average Days 1, 2, 3 -> (20+30+40)/3 = 30.0
     assert result.loc[3, "spend_lag_1d"] == 40.0
     assert result.loc[3, "spend_roll_mean_3d"] == pytest.approx(30.0)
+
+
+def test_build_daily_service_features_tracks_cumulative_growth_and_quota() -> None:
+    clean_df = clean_usage_data(generate_usage_dataset(days=3))
+    svc_df = build_daily_service_features(clean_df)
+
+    ec2 = svc_df[svc_df["service"] == "EC2"].reset_index(drop=True)
+    assert len(ec2) == 3
+    assert ec2["cumulative_usage"].is_monotonic_increasing
+    assert ec2.loc[0, "remaining_quota"] == pytest.approx(750.0 - ec2.loc[0, "cumulative_usage"], abs=1e-2)
+    assert {"usage_growth_rate", "usage_roll_mean_7d", "usage_roll_std_7d", "utilization_pct"}.issubset(
+        svc_df.columns
+    )

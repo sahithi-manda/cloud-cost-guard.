@@ -235,3 +235,205 @@ def test_ml_risk_score_drift_and_delayed_billing_endpoints(client: TestClient) -
     drift_body = drift_resp.json()
     assert drift_body["features_checked"] >= 4
     assert drift_body["overall_drift_detected"] is True
+
+
+def test_ml_evaluate_usage_forecast_and_anomaly_reason(client: TestClient) -> None:
+    eval_resp = client.post("/ml/evaluate", json={"train_ratio": 0.7})
+    assert eval_resp.status_code == 200
+    eval_body = eval_resp.json()
+    assert len(eval_body["forecast_results"]) == 5
+    assert len(eval_body["anomaly_results"]) == 4
+    assert eval_body["best_forecast_model"] in {
+        "seasonal_naive",
+        "moving_average_7d",
+        "holt_winters",
+        "ridge_recursive",
+        "arima",
+    }
+
+    usage_payload = {
+        "records": [
+            {
+                "timestamp": "2026-01-15T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "dev",
+                "resource_id": "i-0idle-test",
+                "usage_qty": 4.0,
+                "usage_unit": "vCPU-hours",
+                "cpu_utilization_pct": 1.2,
+                "network_out_gb": 0.02,
+                "cost_usd": 0.40,
+            }
+        ],
+        "service": "EC2",
+    }
+    uf_resp = client.post("/ml/usage-forecast", json=usage_payload)
+    assert uf_resp.status_code == 200
+    uf_body = uf_resp.json()
+    assert uf_body["services_tracked"] == 1
+    assert uf_body["forecasts"][0]["confidence"] == "low"
+
+    anom_resp = client.post("/ml/anomalies", json={"records": usage_payload["records"]})
+    assert anom_resp.status_code == 200
+    assert "Idle compute resource" in anom_resp.json()["detections"][0]["reason"]
+
+
+def test_ml_free_tier_prediction_supports_entitlements_and_data_transfer(
+    client: TestClient,
+) -> None:
+    health_resp = client.get("/ml/health")
+    assert health_resp.status_code == 200
+    assert health_resp.json()["model_version"] == "v1"
+
+    payload = {
+        "records": [
+            {
+                "timestamp": "2026-06-01T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "EC2",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "i-0acct-paid",
+                "usage_qty": 24.0,
+                "usage_unit": "instance-hours",
+                "cpu_utilization_pct": 45.0,
+                "network_out_gb": 0.0,
+                "cost_usd": 0.96,
+            },
+            {
+                "timestamp": "2026-06-01T12:00:00Z",
+                "account_id": "123456789012",
+                "service": "DataTransfer",
+                "region": "us-east-1",
+                "environment": "prod",
+                "resource_id": "nat-egress-01",
+                "usage_qty": 15.0,
+                "usage_unit": "GB",
+                "cpu_utilization_pct": None,
+                "network_out_gb": 0.0,
+                "cost_usd": 1.35,
+            },
+        ],
+        "entitlements": [
+            {
+                "service": "EC2",
+                "free_tier_type": "none",
+                "free_tier_applicable": False,
+                "monthly_free_limit": None,
+            },
+            {
+                "service": "DataTransfer",
+                "usage_unit": "GB",
+                "free_tier_type": "always_free",
+                "free_tier_applicable": True,
+                "monthly_free_limit": 100.0,
+                "metric_type": "additive",
+            },
+        ],
+    }
+    resp = client.post("/ml/free-tier-prediction", json=payload)
+    assert resp.status_code == 200
+    by_svc = {item["service"]: item for item in resp.json()["forecasts"]}
+    assert by_svc["EC2"]["status"] == "NOT_APPLICABLE"
+    assert by_svc["DataTransfer"]["used_qty"] == pytest.approx(15.0)
+    assert by_svc["DataTransfer"]["remaining_qty"] == pytest.approx(85.0)
+
+    uf_dt = client.post(
+        "/ml/usage-forecast",
+        json={
+            "records": payload["records"],
+            "service": "DataTransfer",
+            "entitlements": payload["entitlements"],
+        },
+    )
+    assert uf_dt.status_code == 200
+    assert uf_dt.json()["services_tracked"] == 1
+    assert uf_dt.json()["forecasts"][0]["service"] == "DataTransfer"
+
+
+def test_ml_accepts_daily_usage_records_per_row_metric_type_and_rejects_delayed_nonzero_cost(
+    client: TestClient,
+) -> None:
+    daily_payload = {
+        "usage_records": [
+            {
+                "date": "2026-06-01",
+                "billing_period": "2026-06",
+                "account_id": "acct-startup-free",
+                "region": "us-east-1",
+                "service": "S3",
+                "resource_id": "bucket-daily-01",
+                "usage_type": "TimedStorage-ByteHrs",
+                "usage_amount": 3.0,
+                "usage_unit": "GB",
+                "metric_type": "gauge",
+                "cost_usd": 0.07,
+                "currency": "USD",
+                "is_billing_delayed": False,
+                "avg_cpu_utilization": None,
+            },
+            {
+                "date": "2026-06-02",
+                "billing_period": "2026-06",
+                "account_id": "acct-startup-free",
+                "region": "us-east-1",
+                "service": "S3",
+                "resource_id": "bucket-daily-01",
+                "usage_type": "TimedStorage-ByteHrs",
+                "usage_amount": 3.5,
+                "usage_unit": "GB",
+                "metric_type": "gauge",
+                "cost_usd": 0.08,
+                "currency": "USD",
+                "is_billing_delayed": False,
+                "avg_cpu_utilization": None,
+            },
+        ]
+    }
+    ft_resp = client.post("/ml/free-tier-prediction", json=daily_payload)
+    assert ft_resp.status_code == 200
+    s3_item = {i["service"]: i for i in ft_resp.json()["forecasts"]}["S3"]
+    assert s3_item["used_qty"] == pytest.approx(3.5)
+    assert s3_item["daily_burn_rate"] == pytest.approx(0.5)
+
+    rec_payload = {
+        "usage_records": [
+            {
+                "date": f"2026-06-{d:02d}",
+                "account_id": "acct-startup-free",
+                "region": "us-east-1",
+                "service": "EC2",
+                "resource_id": "i-daily-idle-01",
+                "usage_amount": 24.0,
+                "usage_unit": "instance-hours",
+                "metric_type": "additive",
+                "cost_usd": 5.0 if d == 10 else 5.0,
+                "is_billing_delayed": False,
+                "avg_cpu_utilization": 1.0 if d == 10 else 45.0,
+            }
+            for d in range(1, 11)
+        ]
+    }
+    anom_resp = client.post("/ml/anomalies", json=rec_payload)
+    assert anom_resp.status_code == 200
+    # Day 10 daily idle EC2 must trigger immediately without waiting 6 daily rows
+    assert anom_resp.json()["detections"][-1]["predicted_type"] == "idle_resource"
+
+    invalid_delayed = {
+        "usage_records": [
+            {
+                "date": "2026-06-03",
+                "account_id": "acct-startup-free",
+                "service": "S3",
+                "resource_id": "bucket-daily-01",
+                "usage_amount": 3.5,
+                "usage_unit": "GB",
+                "cost_usd": 0.0,
+                "is_billing_delayed": True,
+            }
+        ]
+    }
+    bad_resp = client.post("/ml/anomalies", json=invalid_delayed)
+    assert bad_resp.status_code == 422

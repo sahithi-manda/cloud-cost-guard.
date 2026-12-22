@@ -3,6 +3,7 @@ import pandas as pd
 import pytest
 
 from cloud_cost_guard.evaluation.metrics import (
+    compute_interval_coverage,
     error_analysis_report,
     evaluate_anomaly_report,
     threshold_sweep_report,
@@ -72,3 +73,12 @@ def test_threshold_sweep_report_shows_precision_recall_tradeoff() -> None:
     assert list(sweep["flagged"]) == [4, 2]
     assert sweep.loc[1, "precision"] == 1.0
     assert sweep.loc[1, "recall"] == 1.0
+
+
+def test_compute_interval_coverage_calculates_percentage() -> None:
+    coverage = compute_interval_coverage(
+        [10.0, 20.0, 35.0, 40.0],
+        [8.0, 15.0, 25.0, 38.0],
+        [12.0, 22.0, 30.0, 42.0],
+    )
+    assert coverage == 75.0

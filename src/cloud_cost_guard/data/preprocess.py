@@ -2,9 +2,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from cloud_cost_guard.data.schema import AnomalyType, COMPUTE_SERVICES
+
+
+def infer_step_hours(timestamps: pd.Series) -> float:
+    """Infer nominal sampling interval in hours (24.0 for daily series, else 1.0)."""
+    unique_ts = pd.to_datetime(timestamps, utc=True).drop_duplicates().sort_values()
+    if len(unique_ts) < 2:
+        return 1.0
+    median_hours = float(unique_ts.diff().dropna().dt.total_seconds().median() / 3600.0)
+    return 24.0 if median_hours >= 20.0 else 1.0
 
 
 def load_raw_usage_csv(csv_path: Path | str) -> pd.DataFrame:
@@ -51,6 +61,13 @@ def clean_usage_data(df: pd.DataFrame) -> pd.DataFrame:
         )
         out["cost_usd"] = filled_cost.fillna(0.0)
     out["cost_usd"] = out["cost_usd"].clip(lower=0.0)
+
+    if "metric_type" in out.columns:
+        out["metric_type"] = (
+            out["metric_type"]
+            .where(out["metric_type"].notna(), np.nan)
+            .apply(lambda v: str(v).strip() if pd.notna(v) and str(v).strip() else np.nan)
+        )
 
     out["cpu_utilization_pct"] = out["cpu_utilization_pct"].astype(float).clip(0.0, 100.0)
 
