@@ -9,7 +9,6 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from ml.anomaly_detection.anomaly_pipeline import run_anomaly_detection
@@ -38,12 +37,12 @@ from ml.utils.model_utils import load_latest_bundle
 
 
 def _sanitize_records(df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Convert DataFrame to JSON-safe records (timestamps -> ISO, NaN -> None)."""
+    """Convert DataFrame to strict JSON-safe records (timestamps -> ISO, NaN -> None)."""
     safe = df.copy()
     for col in safe.columns:
         if pd.api.types.is_datetime64_any_dtype(safe[col]):
             safe[col] = safe[col].dt.strftime("%Y-%m-%d")
-    return safe.where(safe.notna(), None).to_dict(orient="records")
+    return safe.astype(object).where(pd.notna(safe), None).to_dict(orient="records")
 
 
 def run_inference_pipeline(
@@ -54,10 +53,7 @@ def run_inference_pipeline(
     account_budgets_usd: dict[str, float] | None = None,
     random_seed: int = 42,
 ) -> dict[str, Any]:
-    """Run full Cloud Cost Guard intelligence on unlabeled incoming DataFrames.
-
-    Never reads or requires synthetic ground-truth label columns.
-    """
+    """Run full Cloud Cost Guard intelligence on unlabeled incoming DataFrames."""
     if horizon_days <= 0:
         raise ValueError(f"horizon_days must be > 0, got {horizon_days}.")
 
@@ -68,7 +64,6 @@ def run_inference_pipeline(
     if missing_e:
         raise ValueError(f"entitlements_df is missing required columns: {missing_e}")
 
-    # Load selected model bundle if available; otherwise use safe defaults
     bundle: dict[str, Any] = {}
     model_version = "default_unpersisted"
     if models_dir is not None and (models_dir / "latest_manifest.json").exists():
@@ -78,21 +73,17 @@ def run_inference_pipeline(
     selected_cost_models: dict[str, str] = bundle.get("selected_cost_models", {})
     selected_usage_models: dict[str, str] = bundle.get("selected_usage_models", {})
 
-    # Strip any synthetic labels defensively so inference is strictly unlabeled
     drop_labels = [c for c in SYNTHETIC_LABEL_COLUMNS if c in usage_df.columns]
     unlabeled_usage = usage_df.drop(columns=drop_labels).copy()
 
-    # 1. Preprocess & merge entitlements
     u_clean, _ = clean_usage_billing(unlabeled_usage)
     e_clean, _ = clean_entitlements(entitlements_df)
     u_ready, _ = handle_missing_values(u_clean)
     u_merged = merge_entitlements(u_ready, e_clean)
     daily_cost_df = aggregate_daily_account_cost(u_merged)
 
-    # 2. Leak-free features
     u_feat = build_usage_billing_features(u_merged)
 
-    # 3. Cost forecasts using persisted winning model (fallback: seasonal_naive_7d)
     cost_fc_rows: list[dict[str, Any]] = []
     for account_id, acct_df in daily_cost_df.groupby("account_id", sort=True):
         acct_df = acct_df.sort_values("date", ignore_index=True)
@@ -114,7 +105,6 @@ def run_inference_pipeline(
             )
     cost_fc_df = pd.DataFrame(cost_fc_rows)
 
-    # 4. Usage forecasts per (account, service)
     svc_daily = aggregate_daily_service_usage(u_ready)
     usage_fc_rows: list[dict[str, Any]] = []
     for (acct, svc, unit, mtype), grp in svc_daily.groupby(
@@ -144,7 +134,6 @@ def run_inference_pipeline(
             )
     usage_fc_df = pd.DataFrame(usage_fc_rows)
 
-    # 5. Free-tier predictions, anomaly detection, risk scoring, recommendations & XAI
     limit_preds_df = build_free_tier_predictions(u_ready, usage_fc_df, e_clean)
     det_df, _ = run_anomaly_detection(u_feat, random_state=random_seed)
     risk_df = build_risk_scores(
@@ -156,7 +145,6 @@ def run_inference_pipeline(
     anom_exps = explain_flagged_anomalies(det_df, max_items=15)
     rec_exps = explain_recommendations(rec_dicts, risk_df)
 
-    # Only return flagged anomaly rows to keep API payloads crisp
     high_prec = (
         det_df["flag_usage_zscore"].astype(bool)
         | det_df["flag_idle_ec2_rule"].astype(bool)
