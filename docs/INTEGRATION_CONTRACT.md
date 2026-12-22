@@ -4,28 +4,28 @@ Canonical integration specification for the `src/cloud_cost_guard/` FastAPI ML m
 
 ## 1. Running the ML Service (Local & Docker Compose)
 
-Local development:
+Local development (`.venv`):
 
 ```powershell
 $env:PYTHONPATH = "src"
-uvicorn cloud_cost_guard.api.main:app --host 0.0.0.0 --port 8001 --reload
+.\.venv\Scripts\python.exe -m uvicorn cloud_cost_guard.api.main:app --host 0.0.0.0 --port 8001 --reload
 ```
 
-Docker Compose service snippet (for `docker-compose.yml` alongside `backend` and `postgres`):
+Docker Compose (`docker-compose.yml` is ready at repo root with `ml-engine` on `8001:8001` and `postgres` on `5432:5432`):
 
-```yaml
-services:
-  ml-engine:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8001:8001"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ml/health')"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
+```powershell
+docker compose up -d ml-engine postgres
+```
+
+Python backend integration client (`src/cloud_cost_guard/integrations/ml_client.py`):
+
+```python
+from cloud_cost_guard.integrations import MLServiceClient
+
+with MLServiceClient(base_url="http://ml-engine:8001") as ml:
+    health = ml.health()
+    forecasts = ml.free_tier_prediction(usage_records, entitlements=entitlements)
+    anomalies = ml.detect_anomalies(usage_records)
 ```
 
 ---
@@ -35,13 +35,13 @@ services:
 | Method | Path | Purpose |
 | :--- | :--- | :--- |
 | `GET` | `/ml/health` | Service readiness, `model_version` (`v1`), SHA-256-verified detector status, baseline history days |
-| `POST` | `/ml/forecast` | Account-level daily cost forecasts (`arima`, `holt_winters`, `ridge`) with 95% confidence bounds |
+| `POST` | `/ml/forecast` | Account-level daily cost forecasts (`arima`, `holt_winters`, `ridge`), 95% bounds, and Ridge feature drivers (`explanation`, `top_feature_drivers`) |
 | `POST` | `/ml/usage-forecast` | Unit-safe service usage forecast (7d/30d, exhaustion date, `confidence`, `data_period`) |
 | `POST` | `/ml/free-tier` | Free-tier quota exhaustion predictions (`POST /ml/free-tier-prediction` also supported as alias) |
 | `POST` | `/ml/anomalies` | Hybrid Isolation Forest + sustained-idle anomaly detections with human-readable `reason` |
-| `POST` | `/ml/risk-score` | Interpretable `0-100` account & per-resource risk score and severity tier |
-| `POST` | `/ml/recommendations` | Prioritized FinOps remediation playbook + waste & monthly savings (omits delayed billing) |
-| `POST` | `/ml/drift` | Two-sample Kolmogorov-Smirnov (`scipy.stats.ks_2samp`) feature drift check |
+| `POST` | `/ml/risk-score` | Interpretable `0-100` account & per-resource risk score (accepts optional `entitlements`) |
+| `POST` | `/ml/recommendations` | Read-only FinOps playbook (`automated_action_allowed: false`) + waste & monthly savings |
+| `POST` | `/ml/drift` | Two-sample KS + Population Stability Index (`PSI`) drift checks & `retrain_recommended` trigger |
 | `POST` | `/ml/evaluate` | Holdout benchmark across 5 forecasters and 4 anomaly detectors (`PR-AUC`, `ROC-AUC`, `interval_coverage_pct`) |
 
 ---

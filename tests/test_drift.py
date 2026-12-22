@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from cloud_cost_guard.monitoring.drift import detect_data_drift
+from cloud_cost_guard.monitoring.drift import compute_psi, detect_data_drift
 
 
 def _make_distribution(mean_cost: float, n: int = 200, seed: int = 42) -> pd.DataFrame:
@@ -46,3 +46,18 @@ def test_detect_data_drift_validates_inputs() -> None:
 
     with pytest.raises(ValueError, match="No matching drift features"):
         detect_data_drift(ref, pd.DataFrame({"unrelated": [1.0, 2.0]}))
+
+
+def test_psi_and_retrain_trigger_flag_significant_shift_and_mae_degradation() -> None:
+    ref = _make_distribution(mean_cost=1.0, n=200, seed=1)
+    cur_same = _make_distribution(mean_cost=1.0, n=200, seed=3)
+    assert compute_psi(ref["cost_usd"], cur_same["cost_usd"]) < 0.25
+
+    cur_shifted = _make_distribution(mean_cost=3.5, n=200, seed=2)
+    report = detect_data_drift(ref, cur_shifted, mae_baseline=2.0, mae_current=3.0)
+    cost_res = next(r for r in report.feature_reports if r.feature == "cost_usd")
+    assert cost_res.psi >= 0.25
+    assert cost_res.drift_level == "significant"
+    assert report.retrain_recommended is True
+    assert "PSI" in report.retrain_reason
+    assert "MAE" in report.retrain_reason

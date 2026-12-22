@@ -250,6 +250,10 @@ class RecommendationReport(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    automated_action_allowed: bool = False
+    disclaimer: str = (
+        "Read-only FinOps advisory recommendations; verify resource ownership before making changes."
+    )
     total_recommendations: int
     critical_count: int
     high_count: int

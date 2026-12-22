@@ -1,0 +1,78 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cloud-cost-guard-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cloudcost}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cloudcost_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-cloud_cost_guard}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cloudcost} -d ${POSTGRES_DB:-cloud_cost_guard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ml-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cloud-cost-guard-ml
+    ports:
+      - "8001:8001"
+    environment:
+      PYTHONPATH: /app/src
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ml/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: cloud-cost-guard-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ml-engine:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONPATH: /app/src:/app
+      ML_SERVICE_URL: http://ml-engine:8001
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-change-me-in-production}
+      DATABASE_URL: sqlite:///data/cloud_cost_guard.db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: cloud-cost-guard-frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: cloud-cost-guard-prometheus
+    volumes:
+      - ./devops/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  postgres_data:

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Cloud Cost Guard Desktop — Starting</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #0f172a;
+        color: #e2e8f0;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 14px;
+        padding: 32px 36px;
+        max-width: 480px;
+        text-align: center;
+      }
+      .spinner {
+        width: 38px;
+        height: 38px;
+        border: 4px solid #334155;
+        border-top-color: #38bdf8;
+        border-radius: 50%;
+        margin: 0 auto 18px;
+        animation: spin 0.9s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      p {
+        color: #94a3b8;
+        line-height: 1.5;
+      }
+      #error-box {
+        display: none;
+        margin-top: 14px;
+        padding: 12px;
+        border-radius: 8px;
+        background: rgba(239, 68, 68, 0.16);
+        border: 1px solid #ef4444;
+        color: #fecaca;
+        text-align: left;
+        font-size: 0.85rem;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="spinner" id="spinner"></div>
+      <h2 id="title">Starting Cloud Cost Guard</h2>
+      <p id="status">Booting local ML Intelligence Engine and FastAPI Backend...</p>
+      <div id="error-box"></div>
+    </div>
+  </body>
+</html>

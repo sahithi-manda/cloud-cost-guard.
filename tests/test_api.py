@@ -437,3 +437,26 @@ def test_ml_accepts_daily_usage_records_per_row_metric_type_and_rejects_delayed_
     }
     bad_resp = client.post("/ml/anomalies", json=invalid_delayed)
     assert bad_resp.status_code == 422
+
+    fc_resp = client.post("/ml/forecast", json={"horizon_days": 5, "model": "arima"})
+    assert fc_resp.status_code == 200
+    fc_body = fc_resp.json()
+    assert fc_body["explanation"]
+    assert len(fc_body["top_feature_drivers"]) == 3
+
+    risk_ent_resp = client.post(
+        "/ml/risk-score",
+        json={
+            "usage_records": daily_payload["usage_records"],
+            "entitlements": [
+                {
+                    "service": "S3",
+                    "free_tier_type": "none",
+                    "free_tier_applicable": False,
+                    "monthly_free_limit": None,
+                }
+            ],
+        },
+    )
+    assert risk_ent_resp.status_code == 200
+    assert risk_ent_resp.json()["component_scores"]["free_tier_risk"] == 0.0

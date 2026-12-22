@@ -1,6 +1,7 @@
 from __future__ import annotations
 from statsmodels.tsa.arima.model import ARIMA
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -342,6 +343,62 @@ class ARIMAForecaster:
                 "upper_bound": upper,
             }
         )
+
+
+def compute_forecast_feature_attributions(
+    daily_df: pd.DataFrame,
+    date_col: str = "date",
+    target_col: str = "total_cost_usd",
+    alpha: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Compute standardized Ridge coefficients ranking lag and calendar forecast drivers."""
+    if len(daily_df) < 3:
+        return []
+    ridge_model = RidgeRecursiveForecaster(alpha=alpha).fit(
+        daily_df, date_col=date_col, target_col=target_col
+    )
+    assert ridge_model._pipeline is not None
+    coefs = ridge_model._pipeline.named_steps["ridge"].coef_
+    ranked = sorted(
+        zip(FORECAST_FEATURE_COLUMNS, coefs),
+        key=lambda pair: abs(float(pair[1])),
+        reverse=True,
+    )
+    return [
+        {
+            "feature": name,
+            "standardized_coefficient": round(float(val), 4),
+            "direction": "increases_forecast" if val >= 0 else "decreases_forecast",
+        }
+        for name, val in ranked
+    ]
+
+
+def build_forecast_explanation(
+    history_df: pd.DataFrame,
+    preds_df: pd.DataFrame,
+    model_name: str,
+    top_attributions: list[dict[str, Any]] | None = None,
+    target_col: str = "total_cost_usd",
+) -> str:
+    """Summarize projected spend vs recent baseline along with top statistical drivers."""
+    horizon = len(preds_df)
+    proj_total = float(preds_df["predicted_cost_usd"].sum()) if horizon else 0.0
+    recent = history_df[target_col].tail(max(horizon, 1)).to_numpy(dtype=float)
+    recent_total = float(np.sum(recent))
+
+    if recent_total > 1e-6:
+        delta_pct = ((proj_total - recent_total) / recent_total) * 100.0
+        comparison = f"({delta_pct:+.1f}% vs. previous {len(recent)}d total of ${recent_total:.2f})"
+    else:
+        comparison = f"(previous {len(recent)}d total was ${recent_total:.2f})"
+
+    drivers = ", ".join(item["feature"] for item in (top_attributions or [])[:3])
+    driver_note = f" Top statistical drivers: {drivers}." if drivers else ""
+    return (
+        f"{model_name} projects ${proj_total:.2f} over the next {horizon} day(s) "
+        f"{comparison}.{driver_note} Reflects statistical association, not causal proof."
+    )
 
 if __name__ == "__main__":
     from cloud_cost_guard.data.preprocess import chronological_split

@@ -149,3 +149,7 @@ def test_recommendations_scale_daily_rows_by_days_not_hours() -> None:
     assert recs[0].observed_waste_usd == pytest.approx(20.0)
     # 10.0/day * (730 / 24) = 304.17/month rather than 7300.00/month
     assert recs[0].estimated_monthly_savings_usd == pytest.approx(304.17, abs=0.05)
+
+    report = build_recommendation_report(df, min_hours=2, min_waste_usd=1.0)
+    assert report.automated_action_allowed is False
+    assert "Read-only" in report.disclaimer

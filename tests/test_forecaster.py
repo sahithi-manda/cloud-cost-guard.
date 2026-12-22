@@ -8,6 +8,8 @@ from cloud_cost_guard.models.forecaster import (
     MovingAverageForecaster,
     RidgeRecursiveForecaster,
     SeasonalNaiveForecaster,
+    build_forecast_explanation,
+    compute_forecast_feature_attributions,
     despike_training_series,
     evaluate_forecast,
 )
@@ -132,3 +134,16 @@ def test_moving_average_forecaster_predicts_trailing_mean() -> None:
     df = pd.DataFrame({"date": dates, "total_cost_usd": [10.0, 20.0, 30.0, 40.0, 50.0]})
     preds = MovingAverageForecaster(window=3).fit(df).predict(horizon=2)
     assert preds["predicted_cost_usd"].tolist() == [40.0, 40.0]
+
+
+def test_compute_forecast_feature_attributions_and_explanation() -> None:
+    df = _make_synthetic_daily_series(days=28)
+    preds_df = ARIMAForecaster(seasonal_periods=7).fit(df.iloc[:21]).predict(horizon=7)
+    attributions = compute_forecast_feature_attributions(df.iloc[:21])
+    assert len(attributions) == 7
+    assert abs(attributions[0]["standardized_coefficient"]) >= abs(
+        attributions[-1]["standardized_coefficient"]
+    )
+    explanation = build_forecast_explanation(df.iloc[:21], preds_df, "arima", attributions)
+    assert "Top statistical drivers:" in explanation
+    assert "not causal proof" in explanation

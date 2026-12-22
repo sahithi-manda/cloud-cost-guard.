@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CloudCostGuardReadOnlyBillingAndTelemetry",
+      "Effect": "Allow",
+      "Action": [
+        "ce:GetCostAndUsage",
+        "ce:GetCostForecast",
+        "ce:GetUsageForecast",
+        "freetier:GetFreeTierUsage",
+        "cloudwatch:GetMetricData",
+        "cloudwatch:ListMetrics",
+        "ec2:DescribeInstances",
+        "s3:ListAllMyBuckets",
+        "lambda:ListFunctions",
+        "rds:DescribeDBInstances",
+        "eks:ListClusters"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

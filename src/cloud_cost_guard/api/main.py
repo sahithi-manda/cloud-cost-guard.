@@ -44,6 +44,8 @@ from cloud_cost_guard.models.forecaster import (
     MovingAverageForecaster,
     RidgeRecursiveForecaster,
     SeasonalNaiveForecaster,
+    build_forecast_explanation,
+    compute_forecast_feature_attributions,
     despike_training_series,
     evaluate_forecast,
 )
@@ -122,6 +124,8 @@ class ForecastResponse(BaseModel):
     model_used: str
     horizon: int
     total_predicted_spend_usd: float
+    explanation: str = ""
+    top_feature_drivers: list[dict[str, Any]] = Field(default_factory=list)
     forecast: list[ForecastPoint]
 
 
@@ -249,6 +253,17 @@ class DriftRequest(BaseModel):
     ks_threshold: float = Field(default=0.20, gt=0.0, le=1.0)
 
 
+class RiskScoreRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    records: list[TelemetryRecordInput] = Field(
+        min_length=1,
+        validation_alias=AliasChoices("records", "usage_records"),
+    )
+    entitlements: Optional[list[ServiceEntitlement]] = None
+    billing_cycle_days: int = Field(default=30, ge=1, le=31)
+
+
 class UsageForecastRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -366,10 +381,16 @@ def _run_forecast(
         for _, row in preds_df.iterrows()
     ]
     total_spend = round(sum(pt.predicted_cost_usd for pt in points), 2)
+    attributions = compute_forecast_feature_attributions(clean_history)
+    explanation = build_forecast_explanation(
+        clean_history, preds_df, model_name, top_attributions=attributions
+    )
     return ForecastResponse(
         model_used=model_name,
         horizon=horizon,
         total_predicted_spend_usd=total_spend,
+        explanation=explanation,
+        top_feature_drivers=attributions[:3],
         forecast=points,
     )
 
@@ -620,11 +641,16 @@ def create_app(
         )
 
     @ml_router.post("/risk-score", response_model=RiskScoreReport)
-    def ml_risk_score(req: AnomaliesRequest) -> RiskScoreReport:
+    def ml_risk_score(req: RiskScoreRequest) -> RiskScoreReport:
         annotated, _ = _run_detection(
             getattr(application.state, "detector", None), req.records
         )
-        return compute_risk_score(annotated)
+        ft_forecasts = forecast_all_free_tier_services(
+            annotated,
+            billing_cycle_days=req.billing_cycle_days,
+            entitlements=req.entitlements,
+        )
+        return compute_risk_score(annotated, free_tier_forecasts=ft_forecasts)
 
     @ml_router.post("/drift", response_model=DriftReport)
     def ml_drift(req: DriftRequest) -> DriftReport:

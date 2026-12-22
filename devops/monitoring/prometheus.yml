@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "cloud-cost-guard-backend"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["backend:8000"]
+
+  - job_name: "cloud-cost-guard-ml"
+    metrics_path: /ml/health
+    static_configs:
+      - targets: ["ml-engine:8001"]

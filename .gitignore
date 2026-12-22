@@ -5,5 +5,12 @@ __pycache__/
 .ipynb_checkpoints/
 data/raw/*.csv
 data/processed/*.csv
+data/*.db
 reports/figures/*.html
+frontend/node_modules/
+frontend/dist/
+desktop/node_modules/
+desktop/dist/
+devops/terraform/.terraform/
+*.tfstate*
 .env

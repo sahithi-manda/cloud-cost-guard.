@@ -1,0 +1,70 @@
+{
+  "name": "cloud-cost-guard-desktop",
+  "version": "1.0.0",
+  "description": "Standalone Electron desktop application for Cloud Cost Guard",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/runtime.test.mjs",
+    "pack:win": "electron-builder --win portable"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.cloudcostguard.desktop",
+    "productName": "Cloud Cost Guard",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "runtime.js",
+      "loading.html",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../frontend/dist",
+        "to": "frontend/dist"
+      },
+      {
+        "from": "../src",
+        "to": "app_python/src"
+      },
+      {
+        "from": "../backend",
+        "to": "app_python/backend"
+      },
+      {
+        "from": "../cloud",
+        "to": "app_python/cloud"
+      },
+      {
+        "from": "../data_pipeline",
+        "to": "app_python/data_pipeline"
+      },
+      {
+        "from": "../database",
+        "to": "app_python/database"
+      },
+      {
+        "from": "../notifications",
+        "to": "app_python/notifications"
+      },
+      {
+        "from": "../models",
+        "to": "app_python/models"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "signAndEditExecutable": false
+    }
+  }
+}
