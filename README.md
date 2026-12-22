@@ -225,3 +225,9 @@ Current verified status:
 * [ML Architecture & Deliverable Map](docs/ML_DOCUMENTATION.md)
 * [ML Engine Integration Contract (Port 8001)](docs/INTEGRATION_CONTRACT.md)
 * [Read-Only AWS IAM Policy](cloud/iam_configuration/readonly_policy.json)
+
+---
+
+## Team & Contributors
+* **Sahithi Manda** — **AI/ML Lead** (Synthetic AWS Data Generation, Preprocessing, Feature Engineering, Forecasting, Anomaly Detection, Risk Scoring, Drift Monitoring, Explainable Recommendations & FastAPI ML Engine)
+* **Sravya** — **Cloud & Platform Collaborator** (Integration Contract Design, Per-Account Entitlements & SHA-256 Model Versioning Collaboration, and Cloud/Platform Architecture)
